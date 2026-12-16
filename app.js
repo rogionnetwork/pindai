@@ -27,21 +27,35 @@ function toast(t) { const e = $('#toast'); e.textContent = t; e.classList.add('o
 function busy(on, t) { $('#busy').classList.toggle('on', on); $('#busyTxt').textContent = t || 'Memproses…'; }
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const ico = n => `<svg class="i"><use href="#i-${n}"/></svg>`;
-function closeDlg() { $('#mask').classList.remove('on'); }
-$('#mask').addEventListener('click', e => { if (e.target.id === 'mask') closeDlg(); });
+/* dialogs live on their own history entry, so the phone's back button closes them */
+let dlgOpen = false, dlgBack = null, popWait = null;
+function openDlg(onBack) {
+  $('#mask').classList.add('on');
+  dlgBack = onBack || null;
+  if (!dlgOpen) { dlgOpen = true; history.pushState({ ...(history.state || {}), dlg: 1 }, ''); }
+}
+// close from inside the app: drop the dialog's history entry, resolve once that is done
+function closeDlg() {
+  $('#mask').classList.remove('on');
+  dlgBack = null;
+  if (!dlgOpen) return Promise.resolve();
+  dlgOpen = false;
+  return new Promise(r => { popWait = r; history.back(); });
+}
+$('#mask').addEventListener('click', e => { if (e.target.id === 'mask') { const f = dlgBack; closeDlg().then(() => f && f()); } });
 function sheet(title, items) {
   $('#dlg').className = 'dlg sheet';
   $('#dlg').innerHTML = `<h3>${esc(title)}</h3>` + items.map((it, i) => `<button data-i="${i}" class="${it.del ? 'del' : ''}">${ico(it.icon)}${esc(it.label)}</button>`).join('');
-  $('#dlg').querySelectorAll('button').forEach(b => b.onclick = () => { closeDlg(); items[+b.dataset.i].fn(); });
-  $('#mask').classList.add('on');
+  $('#dlg').querySelectorAll('button').forEach(b => b.onclick = () => { closeDlg().then(() => items[+b.dataset.i].fn()); });
+  openDlg();
 }
 function ask(title, msg, okLabel, danger) {
   return new Promise(res => {
     $('#dlg').className = 'dlg';
     $('#dlg').innerHTML = `<h3>${esc(title)}</h3><p>${esc(msg)}</p><div class="row"><button class="ghost" id="aN">Batal</button><button class="btn" id="aY" style="${danger ? 'background:var(--red)' : ''}">${esc(okLabel)}</button></div>`;
-    $('#aN').onclick = () => { closeDlg(); res(false); };
-    $('#aY').onclick = () => { closeDlg(); res(true); };
-    $('#mask').classList.add('on');
+    $('#aN').onclick = () => { closeDlg().then(() => res(false)); };
+    $('#aY').onclick = () => { closeDlg().then(() => res(true)); };
+    openDlg(() => res(false));
   });
 }
 function promptName(title, val) {
@@ -49,9 +63,9 @@ function promptName(title, val) {
     $('#dlg').className = 'dlg';
     $('#dlg').innerHTML = `<h3>${esc(title)}</h3><form id="pf"><input id="pIn" maxlength="80"><div class="row"><button type="button" class="ghost" id="pN">Batal</button><button class="btn">Simpan</button></div></form>`;
     const inp = $('#pIn'); inp.value = val;
-    $('#pN').onclick = () => { closeDlg(); res(null); };
-    $('#pf').onsubmit = e => { e.preventDefault(); closeDlg(); res(inp.value.trim() || val); };
-    $('#mask').classList.add('on'); setTimeout(() => { inp.focus(); inp.select(); }, 50);
+    $('#pN').onclick = () => { closeDlg().then(() => res(null)); };
+    $('#pf').onsubmit = e => { e.preventDefault(); const v = inp.value.trim() || val; closeDlg().then(() => res(v)); };
+    openDlg(() => res(null)); setTimeout(() => { inp.focus(); inp.select(); }, 50);
   });
 }
 
@@ -65,6 +79,8 @@ function show(s) {
 function go(s) { history.pushState({ s }, ''); show(s); }
 function endFlow() { const n = flow; flow = 0; if (n) history.go(-n); else onPop({ state: history.state }); }
 function onPop(e) {
+  if (popWait) { const r = popWait; popWait = null; r(); return; }          // we closed a dialog ourselves
+  if (dlgOpen) { dlgOpen = false; $('#mask').classList.remove('on'); const f = dlgBack; dlgBack = null; if (f) f(); return; } // back closed it
   const s = (e.state && e.state.s) || 'home';
   if ((hSel || pSel) && !(e.state && e.state.sel) && s === cur) { hSel = pSel = null; if (cur === 'home') renderHome(); else renderDoc(); return; }
   hSel = pSel = null;
@@ -548,9 +564,10 @@ async function shareFiles(files, title = 'Pindai') {
       if (e.name === 'NotAllowedError') {
         $('#dlg').className = 'dlg';
         $('#dlg').innerHTML = `<h3>File siap</h3><p>${files.length} file siap dikirim.</p><div class="row"><button class="ghost" id="rN">Batal</button><button class="btn" id="rY">Bagikan</button></div>`;
-        $('#rN').onclick = closeDlg;
-        $('#rY').onclick = () => { closeDlg(); navigator.share({ files, title }).catch(() => {}); };
-        $('#mask').classList.add('on');
+        $('#rN').onclick = () => closeDlg();
+        // share first: it must run straight from the tap
+        $('#rY').onclick = () => { navigator.share({ files, title }).catch(() => {}); closeDlg(); };
+        openDlg();
         return;
       }
     }
@@ -604,7 +621,7 @@ function sendDialog(list, after) {
   const paint = () => segs.forEach(b => b.classList.toggle('on', b.dataset.f === fmt));
   segs.forEach(b => b.onclick = () => { fmt = b.dataset.f; try { localStorage.setItem('pindai-fmt', fmt); } catch (_) {} paint(); });
   paint();
-  $('#sN').onclick = closeDlg;
+  $('#sN').onclick = () => closeDlg();
   $('#sf').onsubmit = async e => {
     e.preventDefault();
     // rename folders that changed
@@ -612,7 +629,7 @@ function sendDialog(list, after) {
       const nm = $('#sn' + k).value.trim(), d = list[k].doc;
       if (nm && nm !== d.name) { d.name = nm; d.updated = Date.now(); await dbPut(d); if (doc && doc.id === d.id) doc.name = nm; }
     }
-    closeDlg();
+    await closeDlg();
     busy(true, fmt === 'pdf' ? 'Membuat PDF…' : 'Menyiapkan gambar…');
     try {
       const files = [];
@@ -626,7 +643,7 @@ function sendDialog(list, after) {
       await shareFiles(files, list.length === 1 ? list[0].doc.name : 'Pindai');
     } catch (err) { busy(false); console.error(err); toast('Gagal menyiapkan file'); }
   };
-  $('#mask').classList.add('on');
+  openDlg();
 }
 
 /* ---------------- camera ---------------- */
