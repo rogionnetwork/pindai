@@ -486,39 +486,61 @@ function layoutCrop() {
   const svg = $('#cSvg'); Object.assign(svg.style, { left: 0, top: 0, width: W + 'px', height: H + 'px' });
   drawQuad();
 }
-function drawQuad() {
-  const pts = C.quad.map(p => [p.x * view.s + view.ox, p.y * view.s + view.oy]);
-  const poly = pts.map(p => p.join(',')).join(' ');
+// handles 0-3 = corners, 4-7 = middle of side k (between corner k and k+1)
+function handles() {
+  const c = C.quad.map(p => ({ x: p.x * view.s + view.ox, y: p.y * view.s + view.oy }));
+  const m = c.map((a, k) => { const b = c[(k + 1) % 4]; return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, ang: Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI }; });
+  return { c, m };
+}
+function drawQuad(active = -1) {
+  const { c, m } = handles();
+  const poly = c.map(p => p.x + ',' + p.y).join(' ');
   $('#cSvg').innerHTML = `<polygon points="${poly}" fill="rgba(20,70,255,.18)" stroke="#3d6bff" stroke-width="2.5"/>` +
-    pts.map((p, i) => `<circle data-i="${i}" cx="${p[0]}" cy="${p[1]}" r="24" fill="transparent"/><circle cx="${p[0]}" cy="${p[1]}" r="11" fill="#fff" stroke="#1446ff" stroke-width="3" pointer-events="none"/>`).join('');
+    m.map((p, k) => `<rect x="-17" y="-7" width="34" height="14" rx="7" transform="translate(${p.x} ${p.y}) rotate(${p.ang})" fill="${active === k + 4 ? '#ffc400' : '#fff'}" stroke="#1446ff" stroke-width="3"/>`).join('') +
+    c.map((p, i) => `<circle cx="${p.x}" cy="${p.y}" r="11" fill="${active === i ? '#ffc400' : '#fff'}" stroke="#1446ff" stroke-width="3"/>`).join('');
 }
 {
-  let drag = -1;
+  let drag = -1, start = null;
   const st = $('#cStage'), loupe = $('#loupe'), lx = loupe.getContext('2d');
   const near = (cx, cy) => {
-    let bi = -1, bd = 44 * 44;
-    C.quad.forEach((p, i) => { const dx = p.x * view.s + view.ox - cx, dy = p.y * view.s + view.oy - cy, d = dx * dx + dy * dy; if (d < bd) { bd = d; bi = i; } });
+    const { c, m } = handles(); let bi = -1, bd = 40 * 40;
+    [...c, ...m].forEach((p, i) => { const d = (p.x - cx) ** 2 + (p.y - cy) ** 2; if (d < bd) { bd = d; bi = i; } });
+    // a corner within 28px wins over a side handle
+    c.forEach((p, i) => { if ((p.x - cx) ** 2 + (p.y - cy) ** 2 < 28 * 28) bi = i; });
     return bi;
   };
   const pos = e => { const r = st.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
   st.addEventListener('pointerdown', e => {
     if (!C) return; const [x, y] = pos(e); drag = near(x, y);
-    if (drag >= 0) { st.setPointerCapture(e.pointerId); move(x, y); }
+    if (drag < 0) return;
+    st.setPointerCapture(e.pointerId);
+    start = { x, y, q: C.quad.map(p => ({ ...p })) };
+    move(x, y);
   });
   st.addEventListener('pointermove', e => { if (drag >= 0) { const [x, y] = pos(e); move(x, y); } });
-  const up = () => { drag = -1; loupe.style.display = 'none'; };
+  const up = () => { if (drag >= 0) drawQuad(); drag = -1; loupe.style.display = 'none'; };
   st.addEventListener('pointerup', up); st.addEventListener('pointercancel', up);
+  const clamp = p => { p.x = Math.min(C.src.width, Math.max(0, p.x)); p.y = Math.min(C.src.height, Math.max(0, p.y)); };
   function move(x, y) {
-    const W = C.src.width, H = C.src.height;
-    const p = C.quad[drag]; p.x = Math.min(W, Math.max(0, (x - view.ox) / view.s)); p.y = Math.min(H, Math.max(0, (y - view.oy) / view.s));
-    drawQuad();
+    let look;
+    if (drag < 4) {
+      const p = C.quad[drag]; p.x = (x - view.ox) / view.s; p.y = (y - view.oy) / view.s; clamp(p); look = p;
+    } else {
+      // side handle: slide the whole side straight in/out, both corners together
+      const k = drag - 4, a0 = start.q[k], b0 = start.q[(k + 1) % 4];
+      let nx = -(b0.y - a0.y), ny = b0.x - a0.x; const len = Math.hypot(nx, ny) || 1; nx /= len; ny /= len;
+      const d = ((x - start.x) * nx + (y - start.y) * ny) / view.s;
+      const a = C.quad[k], b = C.quad[(k + 1) % 4];
+      a.x = a0.x + nx * d; a.y = a0.y + ny * d; b.x = b0.x + nx * d; b.y = b0.y + ny * d; clamp(a); clamp(b);
+      look = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    }
+    drawQuad(drag);
     // magnifier
     loupe.style.display = 'block';
     loupe.style.left = (x < st.clientWidth / 2 ? st.clientWidth - 132 : 12) + 'px';
-    const z = 3;
+    const half = 120 / (view.s * 3);
     lx.fillStyle = '#000'; lx.fillRect(0, 0, 240, 240);
-    const half = 120 / (view.s * z) ;
-    lx.drawImage(C.src, p.x - half, p.y - half, half * 2, half * 2, 0, 0, 240, 240);
+    lx.drawImage(C.src, look.x - half, look.y - half, half * 2, half * 2, 0, 0, 240, 240);
     lx.strokeStyle = '#3d6bff'; lx.lineWidth = 3; lx.beginPath(); lx.moveTo(120, 96); lx.lineTo(120, 144); lx.moveTo(96, 120); lx.lineTo(144, 120); lx.stroke();
   }
 }
