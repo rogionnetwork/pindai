@@ -77,6 +77,25 @@ input[type=search],.dlg input{width:100%;font-size:16px;padding:12px 14px;border
 .bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:8px;padding:10px 12px calc(var(--sb) + 12px);background:var(--card);border-top:1px solid var(--line)}
 .bar button{flex:1;display:flex;flex-direction:column;align-items:center;font-size:12px;gap:2px;padding:6px}
 .bar button.main{background:var(--pri);color:#fff}
+.bar[hidden],.fabs[hidden]{display:none}
+.txtbtn{color:var(--pri);font-weight:700;padding:0 12px;white-space:nowrap}
+.doc,.pg{position:relative}
+.doc img,.pg img{pointer-events:none;-webkit-touch-callout:none}
+.ck{display:none;position:absolute;top:8px;right:8px;width:28px;height:28px;border-radius:50%;border:2px solid #fff;background:#0004;box-shadow:0 1px 4px #0006;align-items:center;justify-content:center;color:#fff}
+.ck svg{width:18px;height:18px;stroke-width:3;opacity:0}
+.selmode .ck{display:flex}
+.selmode .on .ck{background:var(--pri);border-color:var(--pri)}
+.selmode .on .ck svg{opacity:1}
+.selmode .doc.on{outline:3px solid var(--pri);outline-offset:-3px}
+.selmode .pg.on{outline:4px solid var(--pri);outline-offset:-4px}
+.selmode .doc .ck{position:static;flex:none;margin-left:auto;border-color:var(--line);background:transparent}
+.selmode .doc.on .ck{background:var(--pri);border-color:var(--pri)}
+.hint{color:var(--mut);font-size:13px;margin:10px 2px 0}
+.dlg label{display:block;font-size:13px;color:var(--mut);margin:12px 0 4px}
+.seg{display:flex;gap:8px;margin-top:4px}
+.seg button{flex:1;border:2px solid var(--line);font-weight:700}
+.seg button.on{border-color:var(--pri);color:var(--pri);background:color-mix(in srgb,var(--pri) 10%,transparent)}
+.dlg .names{max-height:40vh;overflow-y:auto}
 /* dialogs */
 .mask{position:fixed;inset:0;background:#0008;display:none;align-items:flex-end;justify-content:center;z-index:50}
 .mask.on{display:flex}
@@ -116,18 +135,24 @@ input[type=search],.dlg input{width:100%;font-size:16px;padding:12px 14px;border
  <symbol id="i-right" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
  <symbol id="i-flash" viewBox="0 0 24 24"><path d="M13 3 5 14h6l-1 7 8-11h-6z"/></symbol>
+ <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></symbol>
+ <symbol id="i-all" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 12l3 3 5-6"/></symbol>
  <symbol id="i-jpg" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m3 16 5-5 5 5 3-3 5 5"/></symbol>
 </svg>
 
 <!-- HOME -->
 <section class="scr" id="home">
- <header><h1>Pindai</h1></header>
+ <header id="hHead"></header>
  <div class="body">
   <input type="search" id="q" placeholder="Cari dokumen" aria-label="Cari dokumen">
   <div class="install" id="inst"><span id="instTxt">Pasang Pindai di layar utama HP kamu</span><button id="instBtn">Instal</button></div>
   <div class="list" id="docs"></div>
  </div>
- <div class="fabs">
+ <div class="bar" id="hBar" hidden>
+  <button id="hDel"><svg class="i"><use href="#i-del"/></svg>Hapus</button>
+  <button class="main" id="hSend"><svg class="i"><use href="#i-share"/></svg><span id="hSendTxt">Kirim</span></button>
+ </div>
+ <div class="fabs" id="hFabs">
   <button class="fab2" id="impHome"><svg class="i"><use href="#i-img"/></svg>Impor</button>
   <button class="fab1" id="scanHome"><svg class="i"><use href="#i-cam"/></svg>Pindai</button>
  </div>
@@ -182,18 +207,9 @@ input[type=search],.dlg input{width:100%;font-size:16px;padding:12px 14px;border
 
 <!-- DOC -->
 <section class="scr" id="doc" hidden>
- <header>
-  <button class="bk" aria-label="Kembali"><svg class="i"><use href="#i-back"/></svg></button>
-  <h2 id="dName"></h2>
-  <button id="dMore" aria-label="Menu dokumen"><svg class="i"><use href="#i-dots"/></svg></button>
- </header>
+ <header id="dHead"></header>
  <div class="body"><div class="pages" id="pages"></div></div>
- <div class="bar">
-  <button id="dJpg"><svg class="i"><use href="#i-jpg"/></svg>JPG</button>
-  <button id="dImp"><svg class="i"><use href="#i-img"/></svg>Impor</button>
-  <button class="main" id="dScan"><svg class="i"><use href="#i-cam"/></svg>Pindai</button>
-  <button id="dPdf"><svg class="i"><use href="#i-pdf"/></svg>PDF</button>
- </div>
+ <div class="bar" id="dBar"></div>
 </section>
 
 <div class="mask" id="mask"><div class="dlg" id="dlg"></div></div>

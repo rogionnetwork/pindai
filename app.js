@@ -66,6 +66,8 @@ function go(s) { history.pushState({ s }, ''); show(s); }
 function endFlow() { const n = flow; flow = 0; if (n) history.go(-n); else onPop({ state: history.state }); }
 function onPop(e) {
   const s = (e.state && e.state.s) || 'home';
+  if ((hSel || pSel) && !(e.state && e.state.sel) && s === cur) { hSel = pSel = null; if (cur === 'home') renderHome(); else renderDoc(); return; }
+  hSel = pSel = null;
   if (s === 'home' && pendingOpen) { const id = pendingOpen; pendingOpen = null; show('home'); renderHome(); openDoc(id); return; }
   if (flow > 0 && ['cam', 'crop', 'edit'].includes(cur)) flow--;
   show(s);
@@ -74,7 +76,7 @@ function onPop(e) {
   if (s === 'cam') startCam();
 }
 window.addEventListener('popstate', onPop);
-document.querySelectorAll('.bk').forEach(b => b.onclick = () => history.back());
+document.addEventListener('click', e => { if (e.target.closest('.bk')) history.back(); });
 history.replaceState({ s: 'home' }, '');
 
 /* ---------------- image helpers ---------------- */
@@ -256,19 +258,67 @@ let urls = [];
 function freeUrls() { urls.forEach(u => URL.revokeObjectURL(u)); urls = []; }
 const objUrl = b => { const u = URL.createObjectURL(b); urls.push(u); return u; };
 const fmtDate = t => new Date(t).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' }) + ' ' + new Date(t).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+let hSel = null, pSel = null; // Sets while in select mode
+// tap = onTap, hold ~0.45s = onLong (enters select mode)
+function pressable(el, onTap, onLong) {
+  let t = 0, fired = false, sx = 0, sy = 0;
+  el.addEventListener('pointerdown', e => { fired = false; sx = e.clientX; sy = e.clientY; clearTimeout(t); t = setTimeout(() => { fired = true; if (navigator.vibrate) navigator.vibrate(15); onLong(); }, 450); });
+  el.addEventListener('pointermove', e => { if (Math.hypot(e.clientX - sx, e.clientY - sy) > 10) clearTimeout(t); });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(n => el.addEventListener(n, () => clearTimeout(t)));
+  el.addEventListener('click', e => { e.preventDefault(); if (fired) { fired = false; return; } onTap(); });
+  el.addEventListener('contextmenu', e => e.preventDefault());
+}
+function enterSel(kind, first) {
+  if (kind === 'home') hSel = new Set(first != null ? [first] : []); else pSel = new Set(first != null ? [first] : []);
+  history.pushState({ s: cur, sel: 1 }, '');
+  kind === 'home' ? renderHome() : renderDoc();
+}
+const exitSel = () => history.back();
+const ckBox = `<span class="ck">${ico('check')}</span>`;
+let homeDocs = [];
 async function renderHome() {
   freeUrls();
   const q = $('#q').value.trim().toLowerCase();
-  const docs = (await dbAll()).sort((a, b) => b.updated - a.updated).filter(d => !q || d.name.toLowerCase().includes(q));
-  const box = $('#docs');
-  if (!docs.length) {
+  homeDocs = (await dbAll()).sort((a, b) => b.updated - a.updated).filter(d => !q || d.name.toLowerCase().includes(q));
+  const sel = !!hSel, box = $('#docs');
+  if (sel) for (const id of [...hSel]) if (!homeDocs.some(d => d.id === id)) hSel.delete(id);
+  $('#home').classList.toggle('selmode', sel);
+  $('#hHead').innerHTML = sel
+    ? `<button id="hX" aria-label="Batal pilih">${ico('x')}</button><h2>${hSel.size ? hSel.size + ' terpilih' : 'Pilih folder'}</h2><button class="txtbtn" id="hAll">${hSel.size === homeDocs.length && homeDocs.length ? 'Batal semua' : 'Pilih semua'}</button>`
+    : `<h1>Pindai</h1>${homeDocs.length ? '<button class="txtbtn" id="hPick">Pilih</button>' : ''}`;
+  $('#hFabs').hidden = sel; $('#hBar').hidden = !sel;
+  if (sel) {
+    $('#hX').onclick = exitSel;
+    $('#hAll').onclick = () => { if (hSel.size === homeDocs.length) hSel.clear(); else homeDocs.forEach(d => hSel.add(d.id)); renderHome(); };
+    $('#hSendTxt').textContent = hSel.size ? 'Kirim' : 'Pilih folder dulu';
+  } else if ($('#hPick')) $('#hPick').onclick = () => enterSel('home');
+  if (!homeDocs.length) {
     box.innerHTML = `<div class="empty"><svg viewBox="0 0 120 120"><rect x="28" y="14" width="64" height="88" rx="6" fill="var(--card)" stroke="var(--line)" stroke-width="2"/><path d="M40 36h40M40 48h40M40 60h28" stroke="var(--line)" stroke-width="4" stroke-linecap="round"/><rect x="18" y="70" width="84" height="5" rx="2.5" fill="var(--pri)"/></svg><div>${q ? 'Nggak ada dokumen yang cocok.' : 'Belum ada dokumen. Tekan <b>Pindai</b> untuk mulai.'}</div></div>`;
     return;
   }
-  box.innerHTML = docs.map(d => `<button class="doc" data-id="${esc(d.id)}"><img alt="" src="${d.pages[0] ? objUrl(d.pages[0].thumb) : ''}"><div><b>${esc(d.name)}</b><span>${d.pages.length} halaman · ${esc(fmtDate(d.updated))}</span></div></button>`).join('');
-  box.querySelectorAll('.doc').forEach(b => b.onclick = () => openDoc(b.dataset.id));
+  box.innerHTML = docs_html() + (sel ? '' : '<p class="hint">Tekan lama folder untuk memilih dan mengirim.</p>');
+  box.querySelectorAll('.doc').forEach(b => {
+    const id = b.dataset.id;
+    pressable(b, () => { if (hSel) { hSel.has(id) ? hSel.delete(id) : hSel.add(id); renderHome(); } else openDoc(id); },
+      () => { if (hSel) { hSel.add(id); renderHome(); } else enterSel('home', id); });
+  });
+}
+function docs_html() {
+  return homeDocs.map(d => `<button class="doc${hSel && hSel.has(d.id) ? ' on' : ''}" data-id="${esc(d.id)}"><img alt="" src="${d.pages[0] ? objUrl(d.pages[0].thumb) : ''}"><div><b>${esc(d.name)}</b><span>${d.pages.length} halaman · ${esc(fmtDate(d.updated))}</span></div>${ckBox}</button>`).join('');
 }
 $('#q').addEventListener('input', renderHome);
+$('#hDel').onclick = async () => {
+  if (!hSel || !hSel.size) { toast('Pilih folder dulu'); return; }
+  const n = hSel.size;
+  if (!await ask(`Hapus ${n} folder?`, 'Folder terpilih dan semua halamannya akan dihapus permanen.', 'Hapus', true)) return;
+  for (const id of hSel) await dbDel(id);
+  toast(`${n} folder dihapus`); exitSel();
+};
+$('#hSend').onclick = async () => {
+  if (!hSel || !hSel.size) { toast('Pilih folder dulu'); return; }
+  const list = homeDocs.filter(d => hSel.has(d.id)).map(d => ({ doc: d, idx: d.pages.map((_, i) => i) }));
+  sendDialog(list, renderHome);
+};
 
 /* ---------------- document view ---------------- */
 let doc = null;
@@ -277,17 +327,53 @@ async function renderDoc() {
   if (!doc) return;
   doc = await dbGet(doc.id) || doc;
   freeUrls();
-  $('#dName').textContent = doc.name;
-  $('#pages').innerHTML = doc.pages.map((p, i) => `<button class="pg" data-i="${i}"><img alt="Halaman ${i + 1}" src="${objUrl(p.thumb)}"><i>${i + 1}</i></button>`).join('')
-    + `<button class="pg add" id="addPg">${ico('plus')}Tambah</button>`;
-  $('#pages').querySelectorAll('.pg[data-i]').forEach(b => b.onclick = () => pageMenu(+b.dataset.i));
-  $('#addPg').onclick = () => startScan(doc.id);
+  const sel = !!pSel, n = doc.pages.length;
+  if (sel) for (const i of [...pSel]) if (i >= n) pSel.delete(i);
+  $('#doc').classList.toggle('selmode', sel);
+  $('#dHead').innerHTML = sel
+    ? `<button id="dX" aria-label="Batal pilih">${ico('x')}</button><h2>${pSel.size ? pSel.size + ' terpilih' : 'Pilih halaman'}</h2><button class="txtbtn" id="dAll">${pSel.size === n ? 'Batal semua' : 'Pilih semua'}</button>`
+    : `<button class="bk" aria-label="Kembali">${ico('back')}</button><h2 id="dName"></h2><button id="dMore" aria-label="Menu dokumen">${ico('dots')}</button>`;
+  $('#dBar').innerHTML = sel
+    ? `<button id="dDel">${ico('del')}Hapus</button><button class="main" id="dSend">${ico('share')}${pSel.size ? `Kirim ${pSel.size} halaman` : 'Kirim semua'}</button>`
+    : `<button id="dPick">${ico('all')}Pilih</button><button id="dImp">${ico('img')}Impor</button><button class="main" id="dScan">${ico('cam')}Pindai</button><button id="dSend">${ico('share')}Kirim</button>`;
+  if (sel) {
+    $('#dX').onclick = exitSel;
+    $('#dAll').onclick = () => { if (pSel.size === n) pSel.clear(); else doc.pages.forEach((_, i) => pSel.add(i)); renderDoc(); };
+    $('#dDel').onclick = delSelected;
+  } else {
+    $('#dName').textContent = doc.name;
+    $('#dMore').onclick = docMenu;
+    $('#dPick').onclick = () => enterSel('doc');
+    $('#dImp').onclick = () => { scanTarget = doc.id; $('#fGal').click(); };
+    $('#dScan').onclick = () => startScan(doc.id);
+  }
+  // nothing selected = send everything
+  $('#dSend').onclick = () => {
+    const idx = sel && pSel.size ? [...pSel].sort((a, b) => a - b) : doc.pages.map((_, i) => i);
+    sendDialog([{ doc, idx }], renderDoc);
+  };
+  $('#pages').innerHTML = doc.pages.map((p, i) => `<button class="pg${sel && pSel.has(i) ? ' on' : ''}" data-i="${i}"><img alt="Halaman ${i + 1}" src="${objUrl(p.thumb)}"><i>${i + 1}</i>${ckBox}</button>`).join('')
+    + (sel ? '' : `<button class="pg add" id="addPg">${ico('plus')}Tambah</button>`);
+  $('#pages').querySelectorAll('.pg[data-i]').forEach(b => {
+    const i = +b.dataset.i;
+    pressable(b, () => { if (pSel) { pSel.has(i) ? pSel.delete(i) : pSel.add(i); renderDoc(); } else pageMenu(i); },
+      () => { if (pSel) { pSel.add(i); renderDoc(); } else enterSel('doc', i); });
+  });
+  if (!sel) $('#addPg').onclick = () => startScan(doc.id);
+}
+async function delSelected() {
+  if (!pSel.size) { toast('Pilih halaman dulu'); return; }
+  const n = pSel.size, all = n === doc.pages.length;
+  if (!await ask(`Hapus ${n} halaman?`, all ? 'Semua halaman terpilih, folder ini juga akan ikut terhapus.' : 'Halaman terpilih akan dihapus permanen.', 'Hapus', true)) return;
+  doc.pages = doc.pages.filter((_, i) => !pSel.has(i));
+  if (!doc.pages.length) { await dbDel(doc.id); doc = null; pSel = null; history.go(-2); toast('Folder dihapus'); return; }
+  await saveDoc(); toast(`${n} halaman dihapus`); exitSel();
 }
 function pageMenu(i) {
   const items = [
     { icon: 'edit', label: 'Edit potongan & filter', fn: () => editPage(i) },
     { icon: 'rot', label: 'Putar 90°', fn: () => rotatePage(i) },
-    { icon: 'share', label: 'Bagikan halaman ini (JPG)', fn: () => shareFiles([new File([doc.pages[i].out], `${safe(doc.name)}-${i + 1}.jpg`, { type: 'image/jpeg' })]) },
+    { icon: 'share', label: 'Kirim halaman ini', fn: () => sendDialog([{ doc, idx: [i] }], renderDoc) },
   ];
   if (i > 0) items.push({ icon: 'left', label: 'Pindah ke kiri', fn: () => movePage(i, -1) });
   if (i < doc.pages.length - 1) items.push({ icon: 'right', label: 'Pindah ke kanan', fn: () => movePage(i, 1) });
@@ -315,22 +401,28 @@ async function renderPage(p) {
   p.out = await toBlob(out, 0.88); p.w = out.width; p.h = out.height;
   p.thumb = await toBlob(fit(out, 360), 0.8);
 }
-$('#dMore').onclick = () => sheet(doc.name, [
+const docMenu = () => sheet(doc.name, [
   { icon: 'edit', label: 'Ganti nama', fn: async () => { const n = await promptName('Ganti nama', doc.name); if (n) { doc.name = n; await saveDoc(); renderDoc(); } } },
-  { icon: 'share', label: 'Bagikan PDF', fn: exportPdf },
-  { icon: 'del', label: 'Hapus dokumen', del: true, fn: async () => { if (await ask('Hapus dokumen?', `"${doc.name}" dan semua halamannya akan dihapus permanen.`, 'Hapus', true)) { await dbDel(doc.id); doc = null; history.back(); toast('Dokumen dihapus'); } } },
+  { icon: 'all', label: 'Pilih halaman', fn: () => enterSel('doc') },
+  { icon: 'del', label: 'Hapus folder', del: true, fn: async () => { if (await ask('Hapus folder?', `"${doc.name}" dan semua halamannya akan dihapus permanen.`, 'Hapus', true)) { await dbDel(doc.id); doc = null; history.back(); toast('Folder dihapus'); } } },
 ]);
-$('#dScan').onclick = () => startScan(doc.id);
-$('#dImp').onclick = () => { scanTarget = doc.id; $('#fGal').click(); };
-$('#dPdf').onclick = exportPdf;
-$('#dJpg').onclick = () => shareFiles(doc.pages.map((p, i) => new File([p.out], `${safe(doc.name)}-${i + 1}.jpg`, { type: 'image/jpeg' })));
 
 /* ---------------- export ---------------- */
 const safe = s => s.replace(/[\\/:*?"<>|]+/g, '_').slice(0, 60) || 'dokumen';
-async function shareFiles(files) {
+async function shareFiles(files, title = 'Pindai') {
   if (navigator.canShare && navigator.canShare({ files })) {
-    try { await navigator.share({ files, title: doc ? doc.name : 'Pindai' }); return; }
-    catch (e) { if (e.name === 'AbortError') return; }
+    try { await navigator.share({ files, title }); return; }
+    catch (e) {
+      if (e.name === 'AbortError') return;
+      if (e.name === 'NotAllowedError') {
+        $('#dlg').className = 'dlg';
+        $('#dlg').innerHTML = `<h3>File siap</h3><p>${files.length} file siap dikirim.</p><div class="row"><button class="ghost" id="rN">Batal</button><button class="btn" id="rY">Bagikan</button></div>`;
+        $('#rN').onclick = closeDlg;
+        $('#rY').onclick = () => { closeDlg(); navigator.share({ files, title }).catch(() => {}); };
+        $('#mask').classList.add('on');
+        return;
+      }
+    }
   }
   for (const f of files) {
     const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name;
@@ -362,10 +454,48 @@ async function makePdf(pages) {
   push(x + `trailer\n<< /Size ${total} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
   return new Blob(parts, { type: 'application/pdf' });
 }
-async function exportPdf() {
-  busy(true, 'Membuat PDF…');
-  try { const pdf = await makePdf(doc.pages); busy(false); await shareFiles([new File([pdf], safe(doc.name) + '.pdf', { type: 'application/pdf' })]); }
-  catch (e) { busy(false); toast('Gagal membuat PDF'); console.error(e); }
+let fmt = 'pdf';
+try { fmt = localStorage.getItem('pindai-fmt') || 'pdf'; } catch (_) {}
+// list: [{doc, idx:[page indices]}]; lets the user rename each folder, then shares
+function sendDialog(list, after) {
+  const pages = list.reduce((s, x) => s + x.idx.length, 0);
+  const one = list.length === 1, d0 = list[0].doc;
+  const what = one
+    ? (list[0].idx.length === d0.pages.length ? `Semua ${pages} halaman` : `${pages} dari ${d0.pages.length} halaman`)
+    : `${list.length} folder, ${pages} halaman`;
+  $('#dlg').className = 'dlg';
+  $('#dlg').innerHTML = `<h3>Kirim</h3><p>${esc(what)}</p><form id="sf"><div class="names">${list.map((x, k) =>
+    `<label for="sn${k}">${one ? 'Nama folder' : 'Nama folder ' + (k + 1)}</label><input id="sn${k}" maxlength="80" autocomplete="off">`).join('')}</div>
+    <label>Format</label><div class="seg"><button type="button" data-f="pdf">PDF</button><button type="button" data-f="jpg">JPG</button></div>
+    <div class="row"><button type="button" class="ghost" id="sN">Batal</button><button class="btn" id="sY">Kirim</button></div></form>`;
+  list.forEach((x, k) => { $('#sn' + k).value = x.doc.name; });
+  const segs = $('#dlg').querySelectorAll('.seg button');
+  const paint = () => segs.forEach(b => b.classList.toggle('on', b.dataset.f === fmt));
+  segs.forEach(b => b.onclick = () => { fmt = b.dataset.f; try { localStorage.setItem('pindai-fmt', fmt); } catch (_) {} paint(); });
+  paint();
+  $('#sN').onclick = closeDlg;
+  $('#sf').onsubmit = async e => {
+    e.preventDefault();
+    // rename folders that changed
+    for (let k = 0; k < list.length; k++) {
+      const nm = $('#sn' + k).value.trim(), d = list[k].doc;
+      if (nm && nm !== d.name) { d.name = nm; d.updated = Date.now(); await dbPut(d); if (doc && doc.id === d.id) doc.name = nm; }
+    }
+    closeDlg();
+    busy(true, fmt === 'pdf' ? 'Membuat PDF…' : 'Menyiapkan gambar…');
+    try {
+      const files = [];
+      for (const { doc: d, idx } of list) {
+        const pg = idx.map(i => d.pages[i]);
+        if (fmt === 'pdf') files.push(new File([await makePdf(pg)], safe(d.name) + '.pdf', { type: 'application/pdf' }));
+        else pg.forEach((p, j) => files.push(new File([p.out], `${safe(d.name)}-${j + 1}.jpg`, { type: 'image/jpeg' })));
+      }
+      busy(false);
+      if (after) after();
+      await shareFiles(files, list.length === 1 ? list[0].doc.name : 'Pindai');
+    } catch (err) { busy(false); console.error(err); toast('Gagal menyiapkan file'); }
+  };
+  $('#mask').classList.add('on');
 }
 
 /* ---------------- camera ---------------- */
