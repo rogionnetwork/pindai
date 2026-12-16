@@ -776,7 +776,19 @@ $('#instBtn').onclick = async () => {
 const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
 if (!standalone && /iphone|ipad|ipod/i.test(navigator.userAgent)) { $('#instTxt').textContent = 'Pasang di iPhone: Bagikan → Tambah ke Layar Utama'; $('#instBtn').hidden = true; $('#inst').classList.add('on'); }
 window.addEventListener('appinstalled', () => { $('#inst').classList.remove('on'); toast('Pindai terpasang'); });
-if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  const had = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => {
+    r.update().catch(() => {});
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) r.update().catch(() => {}); });
+  }).catch(() => {});
+  // a new version took over: reload once so its files are used (not mid-scan)
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!had || reloaded) return;
+    if (['home', 'doc', 'view'].includes(cur) && !$('#mask').classList.contains('on')) { reloaded = true; location.reload(); }
+  });
+}
 
 openDB().then(renderHome).catch(() => { $('#docs').innerHTML = '<div class="empty">Penyimpanan browser nggak tersedia, dokumen nggak bisa disimpan.</div>'; });
 
