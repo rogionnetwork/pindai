@@ -96,6 +96,14 @@ input[type=search],.dlg input{width:100%;font-size:16px;padding:12px 14px;border
 .seg button{flex:1;border:2px solid var(--line);font-weight:700}
 .seg button.on{border-color:var(--pri);color:var(--pri);background:color-mix(in srgb,var(--pri) 10%,transparent)}
 .dlg .names{max-height:40vh;overflow-y:auto}
+.sbar{position:sticky;top:-4px;z-index:5;background:var(--bg);margin:-4px -16px 0;padding:8px 16px 10px}
+.sbar .hint{margin:8px 2px 0}
+#vImg{position:absolute;inset:14px;width:calc(100% - 28px);height:calc(100% - 28px);object-fit:contain;-webkit-touch-callout:none;pointer-events:none}
+.vnav{position:absolute;top:50%;margin-top:-26px;width:52px;height:52px;border-radius:50%;background:#000a;color:#fff;display:flex;align-items:center;justify-content:center}
+#vPrev{left:8px}#vNext{right:8px}#vNext svg{transform:scaleX(-1)}
+.vnav[hidden]{display:none}
+.tools button:disabled{opacity:.35}
+#view .tools{gap:2px;padding-inline:4px}#view .tools button{padding:6px 2px;font-size:12px}
 /* dialogs */
 .mask{position:fixed;inset:0;background:#0008;display:none;align-items:flex-end;justify-content:center;z-index:50}
 .mask.on{display:flex}
@@ -144,7 +152,10 @@ input[type=search],.dlg input{width:100%;font-size:16px;padding:12px 14px;border
 <section class="scr" id="home">
  <header id="hHead"></header>
  <div class="body">
-  <input type="search" id="q" placeholder="Cari dokumen" aria-label="Cari dokumen">
+  <div class="sbar">
+   <input type="search" id="q" placeholder="Cari dokumen" aria-label="Cari dokumen">
+   <p class="hint" id="hHint" hidden>Tekan lama folder untuk memilih dan mengirim.</p>
+  </div>
   <div class="install" id="inst"><span id="instTxt">Pasang Pindai di layar utama HP kamu</span><button id="instBtn">Instal</button></div>
   <div class="list" id="docs"></div>
  </div>
@@ -202,6 +213,24 @@ input[type=search],.dlg input{width:100%;font-size:16px;padding:12px 14px;border
  <div class="tools">
   <button id="eRot"><svg class="i"><use href="#i-rot"/></svg>Putar</button>
   <button class="go" id="eSave"><svg class="i"><use href="#i-ok"/></svg>Simpan</button>
+ </div>
+</section>
+
+<!-- PAGE VIEW -->
+<section class="scr dark" id="view" hidden>
+ <header><button class="bk" aria-label="Kembali"><svg class="i"><use href="#i-back"/></svg></button><h2 id="vTitle"></h2></header>
+ <div class="stage" id="vStage">
+  <img id="vImg" alt="Hasil scan">
+  <button class="vnav" id="vPrev" aria-label="Halaman sebelumnya"><svg class="i"><use href="#i-back"/></svg></button>
+  <button class="vnav" id="vNext" aria-label="Halaman berikutnya"><svg class="i"><use href="#i-back"/></svg></button>
+ </div>
+ <div class="tools">
+  <button id="vEdit"><svg class="i"><use href="#i-edit"/></svg>Edit</button>
+  <button id="vRot"><svg class="i"><use href="#i-rot"/></svg>Putar</button>
+  <button id="vLeft"><svg class="i"><use href="#i-left"/></svg>Ke kiri</button>
+  <button id="vRight"><svg class="i"><use href="#i-right"/></svg>Ke kanan</button>
+  <button id="vDel"><svg class="i"><use href="#i-del"/></svg>Hapus</button>
+  <button class="go" id="vSend"><svg class="i"><use href="#i-share"/></svg>Kirim</button>
  </div>
 </section>
 

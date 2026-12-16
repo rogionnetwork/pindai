@@ -73,6 +73,7 @@ function onPop(e) {
   show(s);
   if (s === 'home') renderHome();
   if (s === 'doc') renderDoc();
+  if (s === 'view') renderView();
   if (s === 'cam') startCam();
 }
 window.addEventListener('popstate', onPop);
@@ -287,6 +288,7 @@ async function renderHome() {
     ? `<button id="hX" aria-label="Batal pilih">${ico('x')}</button><h2>${hSel.size ? hSel.size + ' terpilih' : 'Pilih folder'}</h2><button class="txtbtn" id="hAll">${hSel.size === homeDocs.length && homeDocs.length ? 'Batal semua' : 'Pilih semua'}</button>`
     : `<h1>Pindai</h1>${homeDocs.length ? '<button class="txtbtn" id="hPick">Pilih</button>' : ''}`;
   $('#hFabs').hidden = sel; $('#hBar').hidden = !sel;
+  $('#hHint').hidden = sel || !homeDocs.length;
   if (sel) {
     $('#hX').onclick = exitSel;
     $('#hAll').onclick = () => { if (hSel.size === homeDocs.length) hSel.clear(); else homeDocs.forEach(d => hSel.add(d.id)); renderHome(); };
@@ -296,7 +298,7 @@ async function renderHome() {
     box.innerHTML = `<div class="empty"><svg viewBox="0 0 120 120"><rect x="28" y="14" width="64" height="88" rx="6" fill="var(--card)" stroke="var(--line)" stroke-width="2"/><path d="M40 36h40M40 48h40M40 60h28" stroke="var(--line)" stroke-width="4" stroke-linecap="round"/><rect x="18" y="70" width="84" height="5" rx="2.5" fill="var(--pri)"/></svg><div>${q ? 'Nggak ada dokumen yang cocok.' : 'Belum ada dokumen. Tekan <b>Pindai</b> untuk mulai.'}</div></div>`;
     return;
   }
-  box.innerHTML = docs_html() + (sel ? '' : '<p class="hint">Tekan lama folder untuk memilih dan mengirim.</p>');
+  box.innerHTML = docs_html();
   box.querySelectorAll('.doc').forEach(b => {
     const id = b.dataset.id;
     pressable(b, () => { if (hSel) { hSel.has(id) ? hSel.delete(id) : hSel.add(id); renderHome(); } else openDoc(id); },
@@ -356,7 +358,7 @@ async function renderDoc() {
     + (sel ? '' : `<button class="pg add" id="addPg">${ico('plus')}Tambah</button>`);
   $('#pages').querySelectorAll('.pg[data-i]').forEach(b => {
     const i = +b.dataset.i;
-    pressable(b, () => { if (pSel) { pSel.has(i) ? pSel.delete(i) : pSel.add(i); renderDoc(); } else pageMenu(i); },
+    pressable(b, () => { if (pSel) { pSel.has(i) ? pSel.delete(i) : pSel.add(i); renderDoc(); } else openPage(i); },
       () => { if (pSel) { pSel.add(i); renderDoc(); } else enterSel('doc', i); });
   });
   if (!sel) $('#addPg').onclick = () => startScan(doc.id);
@@ -369,29 +371,57 @@ async function delSelected() {
   if (!doc.pages.length) { await dbDel(doc.id); doc = null; pSel = null; history.go(-2); toast('Folder dihapus'); return; }
   await saveDoc(); toast(`${n} halaman dihapus`); exitSel();
 }
-function pageMenu(i) {
-  const items = [
-    { icon: 'edit', label: 'Edit potongan & filter', fn: () => editPage(i) },
-    { icon: 'rot', label: 'Putar 90°', fn: () => rotatePage(i) },
-    { icon: 'share', label: 'Kirim halaman ini', fn: () => sendDialog([{ doc, idx: [i] }], renderDoc) },
-  ];
-  if (i > 0) items.push({ icon: 'left', label: 'Pindah ke kiri', fn: () => movePage(i, -1) });
-  if (i < doc.pages.length - 1) items.push({ icon: 'right', label: 'Pindah ke kanan', fn: () => movePage(i, 1) });
-  items.push({ icon: 'del', label: 'Hapus halaman', del: true, fn: () => delPage(i) });
-  sheet(`Halaman ${i + 1}`, items);
+/* ---------------- page view: the scan big, its tools beneath ---------------- */
+let vIdx = 0;
+function openPage(i) { vIdx = i; go('view'); renderView(); }
+async function renderView() {
+  if (!doc) return;
+  doc = await dbGet(doc.id) || doc;
+  const n = doc.pages.length; if (!n) return;
+  vIdx = Math.max(0, Math.min(vIdx, n - 1));
+  freeUrls();
+  $('#vTitle').textContent = `Halaman ${vIdx + 1} dari ${n}`;
+  $('#vImg').src = objUrl(doc.pages[vIdx].out);
+  $('#vPrev').hidden = vIdx === 0; $('#vNext').hidden = vIdx === n - 1;
+  $('#vLeft').disabled = vIdx === 0; $('#vRight').disabled = vIdx === n - 1;
 }
+const step = d => { const n = doc ? doc.pages.length : 0; if (vIdx + d >= 0 && vIdx + d < n) { vIdx += d; renderView(); } };
+$('#vPrev').onclick = () => step(-1);
+$('#vNext').onclick = () => step(1);
+{
+  let sx = null;
+  const st = $('#vStage');
+  st.addEventListener('pointerdown', e => { if (!e.target.closest('.vnav')) sx = e.clientX; });
+  st.addEventListener('pointerup', e => { if (sx == null) return; const dx = e.clientX - sx; sx = null; if (Math.abs(dx) > 60) step(dx < 0 ? 1 : -1); });
+  st.addEventListener('pointercancel', () => { sx = null; });
+}
+document.addEventListener('keydown', e => { if (cur === 'view' && !$('#mask').classList.contains('on')) { if (e.key === 'ArrowLeft') step(-1); if (e.key === 'ArrowRight') step(1); } });
+$('#vEdit').onclick = () => editPage(vIdx);
+$('#vRot').onclick = () => rotatePage(vIdx);
+$('#vLeft').onclick = () => movePage(vIdx, -1);
+$('#vRight').onclick = () => movePage(vIdx, 1);
+$('#vDel').onclick = () => delPage(vIdx);
+$('#vSend').onclick = () => sendDialog([{ doc, idx: [vIdx] }], renderView);
+const rerender = () => cur === 'view' ? renderView() : renderDoc();
 async function saveDoc() { doc.updated = Date.now(); await dbPut(doc); }
-async function movePage(i, d) { const p = doc.pages.splice(i, 1)[0]; doc.pages.splice(i + d, 0, p); await saveDoc(); renderDoc(); }
+async function movePage(i, d) {
+  if (i + d < 0 || i + d >= doc.pages.length) return;
+  const p = doc.pages.splice(i, 1)[0]; doc.pages.splice(i + d, 0, p); await saveDoc();
+  if (cur === 'view') { vIdx = i + d; toast(`Sekarang halaman ${vIdx + 1}`); }
+  rerender();
+}
 async function delPage(i) {
   if (!await ask('Hapus halaman?', `Halaman ${i + 1} akan dihapus dan nggak bisa dikembalikan.`, 'Hapus', true)) return;
   doc.pages.splice(i, 1);
-  if (!doc.pages.length) { await dbDel(doc.id); doc = null; history.back(); toast('Dokumen kosong dihapus'); return; }
-  await saveDoc(); renderDoc();
+  if (!doc.pages.length) { await dbDel(doc.id); doc = null; history.go(cur === 'view' ? -2 : -1); toast('Dokumen kosong dihapus'); return; }
+  await saveDoc();
+  if (cur === 'view') toast('Halaman dihapus');
+  rerender();
 }
 async function rotatePage(i) {
   busy(true);
   const p = doc.pages[i]; p.rot = ((p.rot || 0) + 1) % 4;
-  await renderPage(p); await saveDoc(); busy(false); renderDoc();
+  await renderPage(p); await saveDoc(); busy(false); rerender();
 }
 // build output + thumb from original + params
 async function renderPage(p) {
