@@ -218,6 +218,51 @@ function background(c) {
   bx.imageSmoothingQuality = 'high'; bx.filter = 'blur(6px)'; bx.drawImage(s, 0, 0, w, h);
   return bx.getImageData(0, 0, w, h).data;
 }
+// black & white: adaptive threshold. Each pixel is compared with the mean of its
+// neighbourhood, so shading, dark cards and light-on-dark print all stay readable.
+function binarize(id, w, h) {
+  const d = id.data, n = w * h;
+  // grey, lightly smoothed (3x3 box) to keep sensor noise from turning into specks
+  const g0 = new Float32Array(n);
+  for (let i = 0, k = 0; i < n; i++, k += 4) g0[i] = 0.299 * d[k] + 0.587 * d[k + 1] + 0.114 * d[k + 2];
+  const g = new Float32Array(n);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - 1), y1 = Math.min(h - 1, y + 1);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - 1), x1 = Math.min(w - 1, x + 1);
+      let s = 0, c = 0;
+      for (let yy = y0; yy <= y1; yy++) for (let xx = x0; xx <= x1; xx++) { s += g0[yy * w + xx]; c++; }
+      g[y * w + x] = s / c;
+    }
+  }
+  // integral image for fast window means
+  const W1 = w + 1, I = new Float64Array(W1 * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let row = 0;
+    for (let x = 0; x < w; x++) { row += g[y * w + x]; I[(y + 1) * W1 + x + 1] = I[y * W1 + x + 1] + row; }
+  }
+  const mean = (x, y, r) => {
+    const x0 = Math.max(0, x - r), y0 = Math.max(0, y - r), x1 = Math.min(w, x + r + 1), y1 = Math.min(h, y + r + 1);
+    return (I[y1 * W1 + x1] - I[y0 * W1 + x1] - I[y1 * W1 + x0] + I[y0 * W1 + x0]) / ((x1 - x0) * (y1 - y0));
+  };
+  // paper white = 92nd percentile of grey
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < n; i++) hist[g[i] | 0]++;
+  let acc = 0, paper = 255;
+  for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= n * 0.92) { paper = v; break; } }
+  const m = Math.min(w, h), r = Math.max(6, Math.round(m / 40)), R = Math.max(r * 4, Math.round(m / 9));
+  const darkCut = paper * 0.55, delta = Math.max(8, paper * 0.06);
+  const out = new ImageData(w, h), o = out.data;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, v = g[i], lm = mean(x, y, r);
+    let white;
+    if (v < lm - delta) white = false;                // darker than its surroundings: ink
+    else if (v > lm + delta) white = true;            // lighter than its surroundings: light print
+    else white = mean(x, y, R) >= darkCut;            // flat area: follow the region (paper or dark card)
+    const k = i * 4; o[k] = o[k + 1] = o[k + 2] = white ? 255 : 0; o[k + 3] = 255;
+  }
+  return out;
+}
 const FILTERS = [
   { id: 'magic', name: 'Ajaib' },
   { id: 'orig', name: 'Asli' },
@@ -230,6 +275,7 @@ function applyFilter(src, f) {
   x.drawImage(src, 0, 0);
   if (f === 'orig') return c;
   const id = x.getImageData(0, 0, c.width, c.height), d = id.data, n = d.length;
+  if (f === 'bw') { x.putImageData(binarize(id, c.width, c.height), 0, 0); return c; }
   if (f === 'light') {
     for (let i = 0; i < n; i += 4) for (let k = 0; k < 3; k++) d[i + k] = (d[i + k] - 128) * 1.12 + 128 + 22;
   } else {
@@ -792,5 +838,5 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 
 openDB().then(renderHome).catch(() => { $('#docs').innerHTML = '<div class="empty">Penyimpanan browser nggak tersedia, dokumen nggak bisa disimpan.</div>'; });
 
-window.__pindai = { detect, warp, applyFilter, makePdf, fullQuad, homography };
+window.__pindai = { detect, warp, applyFilter, binarize, makePdf, fullQuad, homography };
 }
