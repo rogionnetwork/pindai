@@ -218,51 +218,6 @@ function background(c) {
   bx.imageSmoothingQuality = 'high'; bx.filter = 'blur(6px)'; bx.drawImage(s, 0, 0, w, h);
   return bx.getImageData(0, 0, w, h).data;
 }
-// black & white: adaptive threshold. Each pixel is compared with the mean of its
-// neighbourhood, so shading, dark cards and light-on-dark print all stay readable.
-function binarize(id, w, h) {
-  const d = id.data, n = w * h;
-  // grey, lightly smoothed (3x3 box) to keep sensor noise from turning into specks
-  const g0 = new Float32Array(n);
-  for (let i = 0, k = 0; i < n; i++, k += 4) g0[i] = 0.299 * d[k] + 0.587 * d[k + 1] + 0.114 * d[k + 2];
-  const g = new Float32Array(n);
-  for (let y = 0; y < h; y++) {
-    const y0 = Math.max(0, y - 1), y1 = Math.min(h - 1, y + 1);
-    for (let x = 0; x < w; x++) {
-      const x0 = Math.max(0, x - 1), x1 = Math.min(w - 1, x + 1);
-      let s = 0, c = 0;
-      for (let yy = y0; yy <= y1; yy++) for (let xx = x0; xx <= x1; xx++) { s += g0[yy * w + xx]; c++; }
-      g[y * w + x] = s / c;
-    }
-  }
-  // integral image for fast window means
-  const W1 = w + 1, I = new Float64Array(W1 * (h + 1));
-  for (let y = 0; y < h; y++) {
-    let row = 0;
-    for (let x = 0; x < w; x++) { row += g[y * w + x]; I[(y + 1) * W1 + x + 1] = I[y * W1 + x + 1] + row; }
-  }
-  const mean = (x, y, r) => {
-    const x0 = Math.max(0, x - r), y0 = Math.max(0, y - r), x1 = Math.min(w, x + r + 1), y1 = Math.min(h, y + r + 1);
-    return (I[y1 * W1 + x1] - I[y0 * W1 + x1] - I[y1 * W1 + x0] + I[y0 * W1 + x0]) / ((x1 - x0) * (y1 - y0));
-  };
-  // paper white = 92nd percentile of grey
-  const hist = new Uint32Array(256);
-  for (let i = 0; i < n; i++) hist[g[i] | 0]++;
-  let acc = 0, paper = 255;
-  for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= n * 0.92) { paper = v; break; } }
-  const m = Math.min(w, h), r = Math.max(6, Math.round(m / 40)), R = Math.max(r * 4, Math.round(m / 9));
-  const darkCut = paper * 0.55, delta = Math.max(8, paper * 0.06);
-  const out = new ImageData(w, h), o = out.data;
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const i = y * w + x, v = g[i], lm = mean(x, y, r);
-    let white;
-    if (v < lm - delta) white = false;                // darker than its surroundings: ink
-    else if (v > lm + delta) white = true;            // lighter than its surroundings: light print
-    else white = mean(x, y, R) >= darkCut;            // flat area: follow the region (paper or dark card)
-    const k = i * 4; o[k] = o[k + 1] = o[k + 2] = white ? 255 : 0; o[k + 3] = 255;
-  }
-  return out;
-}
 const FILTERS = [
   { id: 'magic', name: 'Ajaib' },
   { id: 'orig', name: 'Asli' },
@@ -275,9 +230,34 @@ function applyFilter(src, f) {
   x.drawImage(src, 0, 0);
   if (f === 'orig') return c;
   const id = x.getImageData(0, 0, c.width, c.height), d = id.data, n = d.length;
-  if (f === 'bw') { x.putImageData(binarize(id, c.width, c.height), 0, 0); return c; }
   if (f === 'light') {
     for (let i = 0; i < n; i += 4) for (let k = 0; k < 3; k++) d[i + k] = (d[i + k] - 128) * 1.12 + 128 + 22;
+  } else if (f === 'bw') {
+    // like a document scanner's B/W: paper -> white, ink -> black, but keep the grey
+    // steps so small print, photos and dark cards stay readable.
+    const bg = background(c), hist = new Uint32Array(256);
+    // how bright each region is on average (smooth): tells paper from a dark card
+    const rw = Math.max(4, Math.round(c.width / 24)), rh = Math.max(4, Math.round(c.height / 24));
+    const rs = canvas(rw, rh), rx = rs.getContext('2d'); rx.imageSmoothingQuality = 'high'; rx.drawImage(c, 0, 0, rw, rh);
+    const rb = canvas(c.width, c.height), rbx = rb.getContext('2d', { willReadFrequently: true });
+    rbx.imageSmoothingQuality = 'high'; rbx.filter = `blur(${Math.round(Math.min(c.width, c.height) / 30)}px)`; rbx.drawImage(rs, 0, 0, c.width, c.height);
+    const reg = rbx.getImageData(0, 0, c.width, c.height).data;
+    for (let i = 0; i < n; i += 4) hist[Math.min(255, (0.3 * bg[i] + 0.59 * bg[i + 1] + 0.11 * bg[i + 2]) | 0)]++;
+    let acc = 0, P = 255;
+    for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= (n / 4) * 0.9) { P = Math.max(60, v); break; } }
+    for (let i = 0; i < n; i += 4) {
+      const l = 0.3 * d[i] + 0.59 * d[i + 1] + 0.11 * d[i + 2];
+      const lb = 0.3 * bg[i] + 0.59 * bg[i + 1] + 0.11 * bg[i + 2];
+      // bright background: flatten it to white; dark areas (a dark card) keep their own level
+      const lr = 0.3 * reg[i] + 0.59 * reg[i + 1] + 0.11 * reg[i + 2];
+      const t = Math.min(1, Math.max(0, (lr - 0.4 * P) / (0.25 * P)));
+      const eff = P * (1 - t) + Math.max(lb, 1) * t;
+      let v = l * 245 / eff;
+      v = (v - 70) * 255 / (236 - 70);
+      v = v < 0 ? 0 : v > 255 ? 255 : v;
+      if (v < 140) v = v * v / 140; // deeper blacks; keep the light greys (photos, faint print)
+      d[i] = d[i + 1] = d[i + 2] = v;
+    }
   } else {
     const bg = background(c);
     for (let i = 0; i < n; i += 4) {
@@ -290,8 +270,7 @@ function applyFilter(src, f) {
         d[i] = r; d[i + 1] = g; d[i + 2] = b;
       } else {
         let l = 0.3 * r + 0.59 * g + 0.11 * b;
-        if (f === 'gray') { l = (l - 128) * 1.3 + 140; if (l > 225) l = 255; }
-        else l = l < 175 ? 0 : 255;
+        l = (l - 128) * 1.3 + 140; if (l > 225) l = 255;
         d[i] = d[i + 1] = d[i + 2] = l;
       }
     }
@@ -705,6 +684,83 @@ function drawQuad(active = -1) {
     m.map((p, k) => `<rect x="-17" y="-7" width="34" height="14" rx="7" transform="translate(${p.x} ${p.y}) rotate(${p.ang})" fill="${active === k + 4 ? '#ffc400' : '#fff'}" stroke="#1446ff" stroke-width="3"/>`).join('') +
     c.map((p, i) => `<circle cx="${p.x}" cy="${p.y}" r="11" fill="${active === i ? '#ffc400' : '#fff'}" stroke="#1446ff" stroke-width="3"/>`).join('');
 }
+/* edge map of the crop image, for snapping handles onto real edges */
+function edgeMap() {
+  if (C.edge && C.edge.src === C.src) return C.edge;
+  const k = Math.min(1, 520 / Math.max(C.src.width, C.src.height));
+  const w = Math.max(8, Math.round(C.src.width * k)), h = Math.max(8, Math.round(C.src.height * k));
+  const cv = canvas(w, h), x = cv.getContext('2d', { willReadFrequently: true });
+  x.imageSmoothingQuality = 'high'; x.drawImage(C.src, 0, 0, w, h);
+  const d = x.getImageData(0, 0, w, h).data, g = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) g[i] = 0.3 * d[i * 4] + 0.59 * d[i * 4 + 1] + 0.11 * d[i * 4 + 2];
+  const gx = new Float32Array(w * h), gy = new Float32Array(w * h);
+  for (let y = 1; y < h - 1; y++) for (let X = 1; X < w - 1; X++) {
+    const i = y * w + X;
+    gx[i] = (g[i - w + 1] + 2 * g[i + 1] + g[i + w + 1] - g[i - w - 1] - 2 * g[i - 1] - g[i + w - 1]) / 4;
+    gy[i] = (g[i + w - 1] + 2 * g[i + w] + g[i + w + 1] - g[i - w - 1] - 2 * g[i - w] - g[i - w + 1]) / 4;
+  }
+  return (C.edge = { src: C.src, k, w, h, gx, gy });
+}
+// how well the segment a-b (image px) sits on one continuous straight edge.
+// Mean contrast across the line, weighted by how much of the line is actually on the edge,
+// so a real border scores high and a row of letters (full of gaps) does not.
+function lineScore(E, a, b) {
+  const ax = a.x * E.k, ay = a.y * E.k, bx = b.x * E.k, by = b.y * E.k;
+  const len = Math.hypot(bx - ax, by - ay); if (len < 4) return 0;
+  const nx = -(by - ay) / len, ny = (bx - ax) / len, N = Math.min(40, Math.max(8, len | 0));
+  let pos = 0, neg = 0, np = 0, nn = 0, cnt = 0;
+  for (let k = 0; k < N; k++) {
+    const t = 0.06 + 0.88 * k / (N - 1);
+    const x = ax + (bx - ax) * t, y = ay + (by - ay) * t;
+    if (x < 1 || y < 1 || x >= E.w - 2 || y >= E.h - 2) continue;
+    let best = 0;
+    for (let o = -1; o <= 1; o++) {
+      const i = Math.round(y + ny * o) * E.w + Math.round(x + nx * o);
+      const v = E.gx[i] * nx + E.gy[i] * ny; if (Math.abs(v) > Math.abs(best)) best = v;
+    }
+    if (best > 0) { pos += best; if (best > 6) np++; } else { neg -= best; if (best < -6) nn++; }
+    cnt++;
+  }
+  if (cnt < N * 0.6) return 0;
+  const main = pos >= neg ? pos : neg, other = pos >= neg ? neg : pos, cov = (pos >= neg ? np : nn) / cnt;
+  return Math.max(0, (main - other * 0.5) / cnt) * cov * cov;
+}
+const SNAP_MIN = 10;
+// corner snap: the point near p where two straight edges meet. Each arm points roughly at
+// a neighbouring corner but may tilt (neighbours are often still off), searched coarse then fine.
+function snapCorner(p, prev, next) {
+  const E = edgeMap(), R = 22 / view.s, L = 90 / view.s;
+  const armAt = (q, o, a0, span, step) => {
+    const l = Math.min(L, Math.hypot(o.x - q.x, o.y - q.y));
+    let b = 0, ba = a0;
+    for (let da = -span; da <= span + 1e-6; da += step) {
+      const a = a0 + da, sc = lineScore(E, q, { x: q.x + Math.cos(a) * l, y: q.y + Math.sin(a) * l });
+      if (sc > b) { b = sc; ba = a; }
+    }
+    return [b, ba];
+  };
+  const inside = q => q.x >= 0 && q.y >= 0 && q.x <= C.src.width && q.y <= C.src.height;
+  const score = (s1, s2, q) => Math.min(s1, s2) < SNAP_MIN ? -1 : s1 + s2 - Math.hypot(q.x - p.x, q.y - p.y) * view.s * 0.12;
+  // coarse
+  const a1 = Math.atan2(prev.y - p.y, prev.x - p.x), a2 = Math.atan2(next.y - p.y, next.x - p.x);
+  let best = null, bs = 0, g1 = a1, g2 = a2;
+  const cs = R / 5;
+  for (let dy = -R; dy <= R + 1e-6; dy += cs) for (let dx = -R; dx <= R + 1e-6; dx += cs) {
+    const q = { x: p.x + dx, y: p.y + dy }; if (!inside(q)) continue;
+    const [s1, b1] = armAt(q, prev, a1, 0.7, 0.1); if (s1 < SNAP_MIN) continue;
+    const [s2, b2] = armAt(q, next, a2, 0.7, 0.1);
+    const sc = score(s1, s2, q); if (sc > bs) { bs = sc; best = q; g1 = b1; g2 = b2; }
+  }
+  if (!best) return null;
+  // fine
+  const c0 = best, fs = cs / 4;
+  for (let dy = -cs; dy <= cs + 1e-6; dy += fs) for (let dx = -cs; dx <= cs + 1e-6; dx += fs) {
+    const q = { x: c0.x + dx, y: c0.y + dy }; if (!inside(q)) continue;
+    const [s1, b1] = armAt(q, prev, g1, 0.1, 0.025), [s2, b2] = armAt(q, next, g2, 0.1, 0.025);
+    const sc = score(s1, s2, q); if (sc > bs) { bs = sc; best = q; }
+  }
+  return best;
+} // mean contrast (grey levels) a line needs before we snap to it
 {
   let drag = -1, start = null;
   const st = $('#cStage'), loupe = $('#loupe'), lx = loupe.getContext('2d');
@@ -730,14 +786,25 @@ function drawQuad(active = -1) {
   function move(x, y) {
     let look;
     if (drag < 4) {
-      const p = C.quad[drag]; p.x = (x - view.ox) / view.s; p.y = (y - view.oy) / view.s; clamp(p); look = p;
+      const p = C.quad[drag]; p.x = (x - view.ox) / view.s; p.y = (y - view.oy) / view.s; clamp(p);
+      // snap: look nearby for the spot where two straight edges meet
+      const best = snapCorner(p, C.quad[(drag + 3) % 4], C.quad[(drag + 1) % 4]);
+      if (best) { p.x = best.x; p.y = best.y; }
+      look = p;
     } else {
       // side handle: slide the whole side straight in/out, both corners together
       const k = drag - 4, a0 = start.q[k], b0 = start.q[(k + 1) % 4];
       let nx = -(b0.y - a0.y), ny = b0.x - a0.x; const len = Math.hypot(nx, ny) || 1; nx /= len; ny /= len;
       const d = ((x - start.x) * nx + (y - start.y) * ny) / view.s;
       const a = C.quad[k], b = C.quad[(k + 1) % 4];
-      a.x = a0.x + nx * d; a.y = a0.y + ny * d; b.x = b0.x + nx * d; b.y = b0.y + ny * d; clamp(a); clamp(b);
+      // snap: the offset near the finger where the side sits on the strongest straight edge
+      const E = edgeMap(), R = 22 / view.s, step = Math.max(0.5 / E.k, R / 30);
+      let bd = d, bs = SNAP_MIN;
+      for (let o = d - R; o <= d + R; o += step) {
+        const sc = lineScore(E, { x: a0.x + nx * o, y: a0.y + ny * o }, { x: b0.x + nx * o, y: b0.y + ny * o }) - Math.abs(o - d) * view.s * 0.08;
+        if (sc > bs) { bs = sc; bd = o; }
+      }
+      a.x = a0.x + nx * bd; a.y = a0.y + ny * bd; b.x = b0.x + nx * bd; b.y = b0.y + ny * bd; clamp(a); clamp(b);
       look = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
     }
     drawQuad(drag);
@@ -838,5 +905,5 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 
 openDB().then(renderHome).catch(() => { $('#docs').innerHTML = '<div class="empty">Penyimpanan browser nggak tersedia, dokumen nggak bisa disimpan.</div>'; });
 
-window.__pindai = { detect, warp, applyFilter, binarize, makePdf, fullQuad, homography };
+window.__pindai = { detect, warp, applyFilter, makePdf, fullQuad, homography };
 }
