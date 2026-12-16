@@ -1,0 +1,602 @@
+'use strict';
+{
+const $ = s => document.querySelector(s);
+const MAXSRC = 3000, MAXOUT = 2400;
+
+/* ---------------- storage (IndexedDB) ---------------- */
+let idb;
+const openDB = () => new Promise((res, rej) => {
+  const r = indexedDB.open('pindai', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('docs', { keyPath: 'id' });
+  r.onsuccess = () => { idb = r.result; res(); };
+  r.onerror = () => rej(r.error);
+});
+const req = (mode, fn) => new Promise((res, rej) => {
+  const r = fn(idb.transaction('docs', mode).objectStore('docs'));
+  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+});
+const dbAll = () => req('readonly', s => s.getAll());
+const dbGet = id => req('readonly', s => s.get(id));
+const dbPut = d => req('readwrite', s => s.put(d));
+const dbDel = id => req('readwrite', s => s.delete(id));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+
+/* ---------------- small UI helpers ---------------- */
+let toastT;
+function toast(t) { const e = $('#toast'); e.textContent = t; e.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => e.classList.remove('on'), 2200); }
+function busy(on, t) { $('#busy').classList.toggle('on', on); $('#busyTxt').textContent = t || 'Memproses…'; }
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const ico = n => `<svg class="i"><use href="#i-${n}"/></svg>`;
+function closeDlg() { $('#mask').classList.remove('on'); }
+$('#mask').addEventListener('click', e => { if (e.target.id === 'mask') closeDlg(); });
+function sheet(title, items) {
+  $('#dlg').className = 'dlg sheet';
+  $('#dlg').innerHTML = `<h3>${esc(title)}</h3>` + items.map((it, i) => `<button data-i="${i}" class="${it.del ? 'del' : ''}">${ico(it.icon)}${esc(it.label)}</button>`).join('');
+  $('#dlg').querySelectorAll('button').forEach(b => b.onclick = () => { closeDlg(); items[+b.dataset.i].fn(); });
+  $('#mask').classList.add('on');
+}
+function ask(title, msg, okLabel, danger) {
+  return new Promise(res => {
+    $('#dlg').className = 'dlg';
+    $('#dlg').innerHTML = `<h3>${esc(title)}</h3><p>${esc(msg)}</p><div class="row"><button class="ghost" id="aN">Batal</button><button class="btn" id="aY" style="${danger ? 'background:var(--red)' : ''}">${esc(okLabel)}</button></div>`;
+    $('#aN').onclick = () => { closeDlg(); res(false); };
+    $('#aY').onclick = () => { closeDlg(); res(true); };
+    $('#mask').classList.add('on');
+  });
+}
+function promptName(title, val) {
+  return new Promise(res => {
+    $('#dlg').className = 'dlg';
+    $('#dlg').innerHTML = `<h3>${esc(title)}</h3><form id="pf"><input id="pIn" maxlength="80"><div class="row"><button type="button" class="ghost" id="pN">Batal</button><button class="btn">Simpan</button></div></form>`;
+    const inp = $('#pIn'); inp.value = val;
+    $('#pN').onclick = () => { closeDlg(); res(null); };
+    $('#pf').onsubmit = e => { e.preventDefault(); closeDlg(); res(inp.value.trim() || val); };
+    $('#mask').classList.add('on'); setTimeout(() => { inp.focus(); inp.select(); }, 50);
+  });
+}
+
+/* ---------------- navigation (works with Android back button) ---------------- */
+let cur = 'home', flow = 0, pendingOpen = null;
+function show(s) {
+  if (cur === 'cam' && s !== 'cam') stopCam();
+  document.querySelectorAll('.scr').forEach(e => e.hidden = e.id !== s);
+  cur = s;
+}
+function go(s) { history.pushState({ s }, ''); show(s); }
+function endFlow() { const n = flow; flow = 0; if (n) history.go(-n); else onPop({ state: history.state }); }
+function onPop(e) {
+  const s = (e.state && e.state.s) || 'home';
+  if (s === 'home' && pendingOpen) { const id = pendingOpen; pendingOpen = null; show('home'); renderHome(); openDoc(id); return; }
+  if (flow > 0 && ['cam', 'crop', 'edit'].includes(cur)) flow--;
+  show(s);
+  if (s === 'home') renderHome();
+  if (s === 'doc') renderDoc();
+  if (s === 'cam') startCam();
+}
+window.addEventListener('popstate', onPop);
+document.querySelectorAll('.bk').forEach(b => b.onclick = () => history.back());
+history.replaceState({ s: 'home' }, '');
+
+/* ---------------- image helpers ---------------- */
+function canvas(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+const toBlob = (c, q = 0.88) => new Promise(r => c.toBlob(r, 'image/jpeg', q));
+async function loadBitmap(blob) {
+  try { return await createImageBitmap(blob, { imageOrientation: 'from-image' }); }
+  catch (_) {
+    const url = URL.createObjectURL(blob);
+    const im = new Image(); im.src = url; await im.decode(); URL.revokeObjectURL(url); return im;
+  }
+}
+// draw any source into a canvas no bigger than max on its long side
+function fit(src, max) {
+  const W = src.width || src.videoWidth, H = src.height || src.videoHeight;
+  const s = Math.min(1, max / Math.max(W, H));
+  const c = canvas(Math.round(W * s), Math.round(H * s));
+  const x = c.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(src, 0, 0, c.width, c.height);
+  return c;
+}
+function rotate(c, n) {
+  n = ((n % 4) + 4) % 4; if (!n) return c;
+  const o = n % 2 ? canvas(c.height, c.width) : canvas(c.width, c.height);
+  const x = o.getContext('2d'); x.translate(o.width / 2, o.height / 2); x.rotate(n * Math.PI / 2); x.drawImage(c, -c.width / 2, -c.height / 2);
+  return o;
+}
+
+/* ---------------- document edge detection ---------------- */
+// Downscale, blur, Otsu threshold, largest bright blob, then its 4 extreme corners.
+function detect(src) {
+  const W = src.width || src.videoWidth, H = src.height || src.videoHeight;
+  if (!W || !H) return null;
+  const s = Math.min(1, 300 / Math.max(W, H)), w = Math.max(8, Math.round(W * s)), h = Math.max(8, Math.round(H * s));
+  const c = canvas(w, h), x = c.getContext('2d', { willReadFrequently: true });
+  x.filter = 'blur(2px)'; x.drawImage(src, 0, 0, w, h);
+  const d = x.getImageData(0, 0, w, h).data, n = w * h, g = new Uint8Array(n), hist = new Uint32Array(256);
+  for (let i = 0; i < n; i++) { const v = (d[i * 4] * 77 + d[i * 4 + 1] * 150 + d[i * 4 + 2] * 29) >> 8; g[i] = v; hist[v]++; }
+  let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let sB = 0, wB = 0, best = 0, t = 128;
+  for (let i = 0; i < 256; i++) {
+    wB += hist[i]; if (!wB) continue; const wF = n - wB; if (!wF) break;
+    sB += i * hist[i]; const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) ** 2;
+    if (v > best) { best = v; t = i; }
+  }
+  const lab = new Int32Array(n), stack = new Int32Array(n);
+  let bestLab = 0, bestArea = 0, cur = 0;
+  for (let i = 0; i < n; i++) {
+    if (g[i] <= t || lab[i]) continue;
+    cur++; let sp = 0, area = 0; stack[sp++] = i; lab[i] = cur;
+    while (sp) {
+      const p = stack[--sp]; area++; const px = p % w, py = (p / w) | 0;
+      if (px > 0 && !lab[p - 1] && g[p - 1] > t) { lab[p - 1] = cur; stack[sp++] = p - 1; }
+      if (px < w - 1 && !lab[p + 1] && g[p + 1] > t) { lab[p + 1] = cur; stack[sp++] = p + 1; }
+      if (py > 0 && !lab[p - w] && g[p - w] > t) { lab[p - w] = cur; stack[sp++] = p - w; }
+      if (py < h - 1 && !lab[p + w] && g[p + w] > t) { lab[p + w] = cur; stack[sp++] = p + w; }
+    }
+    if (area > bestArea) { bestArea = area; bestLab = cur; }
+  }
+  if (bestArea < n * 0.08 || bestArea > n * 0.97) return null;
+  let tl, tr, br, bl, a = Infinity, b = -Infinity, cc = -Infinity, dd = Infinity;
+  for (let i = 0; i < n; i++) {
+    if (lab[i] !== bestLab) continue;
+    const px = i % w, py = (i / w) | 0, s1 = px + py, s2 = px - py;
+    if (s1 < a) { a = s1; tl = [px, py]; } if (s1 > b) { b = s1; br = [px, py]; }
+    if (s2 > cc) { cc = s2; tr = [px, py]; } if (s2 < dd) { dd = s2; bl = [px, py]; }
+  }
+  // pull corners ~1.2% toward the centre so the table edge doesn't leak in
+  const mx = (tl[0] + tr[0] + br[0] + bl[0]) / 4, my = (tl[1] + tr[1] + br[1] + bl[1]) / 4;
+  const q = [tl, tr, br, bl].map(p => ({ x: (p[0] + (mx - p[0]) * 0.012 + 0.5) / s, y: (p[1] + (my - p[1]) * 0.012 + 0.5) / s }));
+  return polyArea(q) > W * H * 0.08 ? q : null;
+}
+function polyArea(q) { let s = 0; for (let i = 0; i < 4; i++) { const a = q[i], b = q[(i + 1) % 4]; s += a.x * b.y - b.x * a.y; } return Math.abs(s / 2); }
+const fullQuad = (W, H, m = 0) => [{ x: W * m, y: H * m }, { x: W * (1 - m), y: H * m }, { x: W * (1 - m), y: H * (1 - m) }, { x: W * m, y: H * (1 - m) }];
+
+/* ---------------- perspective warp ---------------- */
+function homography(from, to) { // maps from[i] -> to[i]
+  const A = [];
+  for (let i = 0; i < 4; i++) {
+    const [x, y] = from[i], [u, v] = to[i];
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y, u]);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y, v]);
+  }
+  for (let c = 0; c < 8; c++) {
+    let p = c; for (let r = c + 1; r < 8; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+    [A[c], A[p]] = [A[p], A[c]];
+    for (let r = 0; r < 8; r++) if (r !== c) { const f = A[r][c] / A[c][c]; for (let k = c; k < 9; k++) A[r][k] -= f * A[c][k]; }
+  }
+  return A.map((r, i) => r[8] / r[i]);
+}
+function warp(src, q, max = MAXOUT) {
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  let w = Math.max(dist(q[0], q[1]), dist(q[3], q[2])), h = Math.max(dist(q[0], q[3]), dist(q[1], q[2]));
+  const sc = Math.min(1, max / Math.max(w, h)); w = Math.max(1, Math.round(w * sc)); h = Math.max(1, Math.round(h * sc));
+  const sw = src.width, sh = src.height;
+  const sx = src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, sw, sh).data;
+  const out = canvas(w, h), ox = out.getContext('2d'), od = ox.createImageData(w, h), o = od.data;
+  const M = homography([[0, 0], [w, 0], [w, h], [0, h]], q.map(p => [p.x, p.y]));
+  let k = 0;
+  for (let y = 0; y < h; y++) {
+    const yy = y + 0.5;
+    for (let x = 0; x < w; x++, k += 4) {
+      const xx = x + 0.5, Z = M[6] * xx + M[7] * yy + 1;
+      const X = (M[0] * xx + M[1] * yy + M[2]) / Z - 0.5, Y = (M[3] * xx + M[4] * yy + M[5]) / Z - 0.5;
+      const x0 = Math.floor(X), y0 = Math.floor(Y);
+      if (x0 < 0 || y0 < 0 || x0 >= sw - 1 || y0 >= sh - 1) { o[k] = o[k + 1] = o[k + 2] = o[k + 3] = 255; continue; }
+      const fx = X - x0, fy = Y - y0, i = (y0 * sw + x0) * 4, j = i + sw * 4;
+      const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+      o[k] = sx[i] * w00 + sx[i + 4] * w10 + sx[j] * w01 + sx[j + 4] * w11;
+      o[k + 1] = sx[i + 1] * w00 + sx[i + 5] * w10 + sx[j + 1] * w01 + sx[j + 5] * w11;
+      o[k + 2] = sx[i + 2] * w00 + sx[i + 6] * w10 + sx[j + 2] * w01 + sx[j + 6] * w11;
+      o[k + 3] = 255;
+    }
+  }
+  ox.putImageData(od, 0, 0);
+  return out;
+}
+
+/* ---------------- filters ---------------- */
+// paper-colour estimate: shrink, take local max (removes ink), blow back up
+function background(c) {
+  const w = c.width, h = c.height, sw = Math.max(4, Math.round(w / 20)), sh = Math.max(4, Math.round(h / 20));
+  const s = canvas(sw, sh), x = s.getContext('2d', { willReadFrequently: true });
+  x.imageSmoothingQuality = 'high'; x.drawImage(c, 0, 0, sw, sh);
+  const id = x.getImageData(0, 0, sw, sh), d = id.data, cp = new Uint8ClampedArray(d);
+  for (let y = 0; y < sh; y++) for (let X = 0; X < sw; X++) {
+    const k = (y * sw + X) * 4;
+    for (let ch = 0; ch < 3; ch++) {
+      let m = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const yy = Math.min(sh - 1, Math.max(0, y + dy)), xx = Math.min(sw - 1, Math.max(0, X + dx));
+        const v = cp[(yy * sw + xx) * 4 + ch]; if (v > m) m = v;
+      }
+      d[k + ch] = m;
+    }
+  }
+  x.putImageData(id, 0, 0);
+  const b = canvas(w, h), bx = b.getContext('2d', { willReadFrequently: true });
+  bx.imageSmoothingQuality = 'high'; bx.filter = 'blur(6px)'; bx.drawImage(s, 0, 0, w, h);
+  return bx.getImageData(0, 0, w, h).data;
+}
+const FILTERS = [
+  { id: 'magic', name: 'Ajaib' },
+  { id: 'orig', name: 'Asli' },
+  { id: 'light', name: 'Terang' },
+  { id: 'gray', name: 'Abu-abu' },
+  { id: 'bw', name: 'Hitam putih' },
+];
+function applyFilter(src, f) {
+  const c = canvas(src.width, src.height), x = c.getContext('2d', { willReadFrequently: true });
+  x.drawImage(src, 0, 0);
+  if (f === 'orig') return c;
+  const id = x.getImageData(0, 0, c.width, c.height), d = id.data, n = d.length;
+  if (f === 'light') {
+    for (let i = 0; i < n; i += 4) for (let k = 0; k < 3; k++) d[i + k] = (d[i + k] - 128) * 1.12 + 128 + 22;
+  } else {
+    const bg = background(c);
+    for (let i = 0; i < n; i += 4) {
+      let r = Math.min(255, d[i] * 245 / Math.max(bg[i], 40)), g = Math.min(255, d[i + 1] * 245 / Math.max(bg[i + 1], 40)), b = Math.min(255, d[i + 2] * 245 / Math.max(bg[i + 2], 40));
+      if (f === 'magic') {
+        r = (r - 128) * 1.25 + 135; g = (g - 128) * 1.25 + 135; b = (b - 128) * 1.25 + 135;
+        const l = 0.3 * r + 0.59 * g + 0.11 * b;
+        if (l > 215) { r = g = b = 255; }
+        else { r = l + (r - l) * 1.25; g = l + (g - l) * 1.25; b = l + (b - l) * 1.25; }
+        d[i] = r; d[i + 1] = g; d[i + 2] = b;
+      } else {
+        let l = 0.3 * r + 0.59 * g + 0.11 * b;
+        if (f === 'gray') { l = (l - 128) * 1.3 + 140; if (l > 225) l = 255; }
+        else l = l < 175 ? 0 : 255;
+        d[i] = d[i + 1] = d[i + 2] = l;
+      }
+    }
+  }
+  x.putImageData(id, 0, 0);
+  return c;
+}
+
+/* ---------------- home ---------------- */
+let urls = [];
+function freeUrls() { urls.forEach(u => URL.revokeObjectURL(u)); urls = []; }
+const objUrl = b => { const u = URL.createObjectURL(b); urls.push(u); return u; };
+const fmtDate = t => new Date(t).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' }) + ' ' + new Date(t).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+async function renderHome() {
+  freeUrls();
+  const q = $('#q').value.trim().toLowerCase();
+  const docs = (await dbAll()).sort((a, b) => b.updated - a.updated).filter(d => !q || d.name.toLowerCase().includes(q));
+  const box = $('#docs');
+  if (!docs.length) {
+    box.innerHTML = `<div class="empty"><svg viewBox="0 0 120 120"><rect x="28" y="14" width="64" height="88" rx="6" fill="var(--card)" stroke="var(--line)" stroke-width="2"/><path d="M40 36h40M40 48h40M40 60h28" stroke="var(--line)" stroke-width="4" stroke-linecap="round"/><rect x="18" y="70" width="84" height="5" rx="2.5" fill="var(--pri)"/></svg><div>${q ? 'Nggak ada dokumen yang cocok.' : 'Belum ada dokumen. Tekan <b>Pindai</b> untuk mulai.'}</div></div>`;
+    return;
+  }
+  box.innerHTML = docs.map(d => `<button class="doc" data-id="${esc(d.id)}"><img alt="" src="${d.pages[0] ? objUrl(d.pages[0].thumb) : ''}"><div><b>${esc(d.name)}</b><span>${d.pages.length} halaman · ${esc(fmtDate(d.updated))}</span></div></button>`).join('');
+  box.querySelectorAll('.doc').forEach(b => b.onclick = () => openDoc(b.dataset.id));
+}
+$('#q').addEventListener('input', renderHome);
+
+/* ---------------- document view ---------------- */
+let doc = null;
+async function openDoc(id) { doc = await dbGet(id); if (!doc) return renderHome(); go('doc'); renderDoc(); }
+async function renderDoc() {
+  if (!doc) return;
+  doc = await dbGet(doc.id) || doc;
+  freeUrls();
+  $('#dName').textContent = doc.name;
+  $('#pages').innerHTML = doc.pages.map((p, i) => `<button class="pg" data-i="${i}"><img alt="Halaman ${i + 1}" src="${objUrl(p.thumb)}"><i>${i + 1}</i></button>`).join('')
+    + `<button class="pg add" id="addPg">${ico('plus')}Tambah</button>`;
+  $('#pages').querySelectorAll('.pg[data-i]').forEach(b => b.onclick = () => pageMenu(+b.dataset.i));
+  $('#addPg').onclick = () => startScan(doc.id);
+}
+function pageMenu(i) {
+  const items = [
+    { icon: 'edit', label: 'Edit potongan & filter', fn: () => editPage(i) },
+    { icon: 'rot', label: 'Putar 90°', fn: () => rotatePage(i) },
+    { icon: 'share', label: 'Bagikan halaman ini (JPG)', fn: () => shareFiles([new File([doc.pages[i].out], `${safe(doc.name)}-${i + 1}.jpg`, { type: 'image/jpeg' })]) },
+  ];
+  if (i > 0) items.push({ icon: 'left', label: 'Pindah ke kiri', fn: () => movePage(i, -1) });
+  if (i < doc.pages.length - 1) items.push({ icon: 'right', label: 'Pindah ke kanan', fn: () => movePage(i, 1) });
+  items.push({ icon: 'del', label: 'Hapus halaman', del: true, fn: () => delPage(i) });
+  sheet(`Halaman ${i + 1}`, items);
+}
+async function saveDoc() { doc.updated = Date.now(); await dbPut(doc); }
+async function movePage(i, d) { const p = doc.pages.splice(i, 1)[0]; doc.pages.splice(i + d, 0, p); await saveDoc(); renderDoc(); }
+async function delPage(i) {
+  if (!await ask('Hapus halaman?', `Halaman ${i + 1} akan dihapus dan nggak bisa dikembalikan.`, 'Hapus', true)) return;
+  doc.pages.splice(i, 1);
+  if (!doc.pages.length) { await dbDel(doc.id); doc = null; history.back(); toast('Dokumen kosong dihapus'); return; }
+  await saveDoc(); renderDoc();
+}
+async function rotatePage(i) {
+  busy(true);
+  const p = doc.pages[i]; p.rot = ((p.rot || 0) + 1) % 4;
+  await renderPage(p); await saveDoc(); busy(false); renderDoc();
+}
+// build output + thumb from original + params
+async function renderPage(p) {
+  const src = await loadBitmap(p.orig);
+  const c = fit(src, MAXSRC);
+  const out = rotate(applyFilter(warp(c, p.quad), p.filter), p.rot || 0);
+  p.out = await toBlob(out, 0.88); p.w = out.width; p.h = out.height;
+  p.thumb = await toBlob(fit(out, 360), 0.8);
+}
+$('#dMore').onclick = () => sheet(doc.name, [
+  { icon: 'edit', label: 'Ganti nama', fn: async () => { const n = await promptName('Ganti nama', doc.name); if (n) { doc.name = n; await saveDoc(); renderDoc(); } } },
+  { icon: 'share', label: 'Bagikan PDF', fn: exportPdf },
+  { icon: 'del', label: 'Hapus dokumen', del: true, fn: async () => { if (await ask('Hapus dokumen?', `"${doc.name}" dan semua halamannya akan dihapus permanen.`, 'Hapus', true)) { await dbDel(doc.id); doc = null; history.back(); toast('Dokumen dihapus'); } } },
+]);
+$('#dScan').onclick = () => startScan(doc.id);
+$('#dImp').onclick = () => { scanTarget = doc.id; $('#fGal').click(); };
+$('#dPdf').onclick = exportPdf;
+$('#dJpg').onclick = () => shareFiles(doc.pages.map((p, i) => new File([p.out], `${safe(doc.name)}-${i + 1}.jpg`, { type: 'image/jpeg' })));
+
+/* ---------------- export ---------------- */
+const safe = s => s.replace(/[\\/:*?"<>|]+/g, '_').slice(0, 60) || 'dokumen';
+async function shareFiles(files) {
+  if (navigator.canShare && navigator.canShare({ files })) {
+    try { await navigator.share({ files, title: doc ? doc.name : 'Pindai' }); return; }
+    catch (e) { if (e.name === 'AbortError') return; }
+  }
+  for (const f of files) {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  }
+  toast(files.length > 1 ? `${files.length} file diunduh` : 'File diunduh');
+}
+async function makePdf(pages) {
+  const enc = new TextEncoder(), parts = [], offs = [];
+  let len = 0;
+  const push = v => { const b = typeof v === 'string' ? enc.encode(v) : v; parts.push(b); len += b.length; };
+  const obj = (id, fn) => { offs[id] = len; push(`${id} 0 obj\n`); fn(); push('\nendobj\n'); };
+  push('%PDF-1.4\n%âãÏÓ\n');
+  const n = pages.length, pid = i => 3 + i * 3;
+  obj(1, () => push('<< /Type /Catalog /Pages 2 0 R >>'));
+  obj(2, () => push(`<< /Type /Pages /Count ${n} /Kids [${pages.map((_, i) => `${pid(i)} 0 R`).join(' ')}] >>`));
+  for (let i = 0; i < n; i++) {
+    const p = pages[i], bytes = new Uint8Array(await p.out.arrayBuffer());
+    const land = p.w > p.h, PW = land ? 841.89 : 595.28, PH = land ? 595.28 : 841.89;
+    const s = Math.min(PW / p.w, PH / p.h), dw = p.w * s, dh = p.h * s, dx = (PW - dw) / 2, dy = (PH - dh) / 2;
+    const cs = `q ${dw.toFixed(2)} 0 0 ${dh.toFixed(2)} ${dx.toFixed(2)} ${dy.toFixed(2)} cm /Im0 Do Q`;
+    obj(pid(i), () => push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PW} ${PH}] /Resources << /XObject << /Im0 ${pid(i) + 2} 0 R >> >> /Contents ${pid(i) + 1} 0 R >>`));
+    obj(pid(i) + 1, () => push(`<< /Length ${cs.length} >>\nstream\n${cs}\nendstream`));
+    obj(pid(i) + 2, () => { push(`<< /Type /XObject /Subtype /Image /Width ${p.w} /Height ${p.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${bytes.length} >>\nstream\n`); push(bytes); push('\nendstream'); });
+  }
+  const total = 3 + n * 3, xref = len;
+  let x = `xref\n0 ${total}\n0000000000 65535 f \n`;
+  for (let i = 1; i < total; i++) x += String(offs[i]).padStart(10, '0') + ' 00000 n \n';
+  push(x + `trailer\n<< /Size ${total} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  return new Blob(parts, { type: 'application/pdf' });
+}
+async function exportPdf() {
+  busy(true, 'Membuat PDF…');
+  try { const pdf = await makePdf(doc.pages); busy(false); await shareFiles([new File([pdf], safe(doc.name) + '.pdf', { type: 'application/pdf' })]); }
+  catch (e) { busy(false); toast('Gagal membuat PDF'); console.error(e); }
+}
+
+/* ---------------- camera ---------------- */
+let stream = null, liveT = 0, scanTarget = null;
+const vid = $('#vid'), ov = $('#ov');
+function startScan(target) { scanTarget = target; flow++; go('cam'); startCam(); }
+async function startCam() {
+  $('#camErr').classList.remove('on');
+  if (stream) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return camFail('Browser ini belum bisa buka kamera langsung (butuh HTTPS).');
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
+    if (cur !== 'cam') return stopCam();
+    vid.srcObject = stream; await vid.play().catch(() => {});
+    const tr = stream.getVideoTracks()[0], caps = tr.getCapabilities ? tr.getCapabilities() : {};
+    $('#torch').hidden = !caps.torch; torchOn = false;
+    liveLoop();
+  } catch (e) { camFail(e.name === 'NotAllowedError' ? 'Izin kamera ditolak. Izinkan kamera di pengaturan browser, atau pakai kamera HP di bawah.' : 'Kamera nggak bisa dibuka di sini.'); }
+}
+function camFail(t) { $('#camErrTxt').textContent = t; $('#camErr').classList.add('on'); }
+function stopCam() {
+  clearTimeout(liveT);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; vid.srcObject = null;
+  ov.getContext('2d').clearRect(0, 0, ov.width, ov.height);
+}
+let torchOn = false;
+$('#torch').onclick = async () => {
+  if (!stream) return; torchOn = !torchOn;
+  try { await stream.getVideoTracks()[0].applyConstraints({ advanced: [{ torch: torchOn }] }); $('#torch').style.color = torchOn ? 'var(--acc)' : ''; } catch (_) {}
+};
+function liveLoop() {
+  if (!stream || cur !== 'cam') return;
+  const vw = vid.videoWidth, vh = vid.videoHeight, r = ov.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+  if (ov.width !== Math.round(r.width * dpr)) { ov.width = Math.round(r.width * dpr); ov.height = Math.round(r.height * dpr); }
+  const x = ov.getContext('2d'); x.clearRect(0, 0, ov.width, ov.height);
+  if (vw) {
+    const q = detect(vid);
+    if (q) {
+      const s = Math.max(ov.width / vw, ov.height / vh), ox = (ov.width - vw * s) / 2, oy = (ov.height - vh * s) / 2;
+      x.beginPath(); q.forEach((p, i) => x[i ? 'lineTo' : 'moveTo'](p.x * s + ox, p.y * s + oy)); x.closePath();
+      x.fillStyle = 'rgba(20,70,255,.22)'; x.fill(); x.lineWidth = 3 * dpr; x.strokeStyle = '#3d6bff'; x.stroke();
+    }
+  }
+  liveT = setTimeout(liveLoop, 350);
+}
+$('#camClose').onclick = () => history.back();
+$('#shutter').onclick = async () => {
+  if (!stream || !vid.videoWidth) return;
+  const c = canvas(vid.videoWidth, vid.videoHeight); c.getContext('2d').drawImage(vid, 0, 0);
+  const blob = await toBlob(c, 0.92);
+  beginCrop(blob, null);
+};
+$('#camGal').onclick = () => $('#fGal').click();
+$('#camFile').onclick = () => $('#fCam').click();
+$('#fCam').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) beginCrop(f, null); };
+$('#fGal').onchange = async e => {
+  const files = [...e.target.files]; e.target.value = '';
+  if (!files.length) return;
+  if (files.length === 1) { if (cur !== 'cam') flow++; beginCrop(files[0], null, cur !== 'cam'); return; }
+  busy(true);
+  try {
+    const pages = [];
+    for (let i = 0; i < files.length; i++) {
+      busy(true, `Memproses ${i + 1} dari ${files.length}…`);
+      pages.push(await autoPage(files[i]));
+    }
+    await addPages(pages);
+  } catch (err) { console.error(err); toast('Ada gambar yang gagal diproses'); }
+  busy(false);
+};
+async function autoPage(file) {
+  const bmp = await loadBitmap(file), c = fit(bmp, MAXSRC);
+  const orig = await toBlob(c, 0.9);
+  const p = { id: uid(), orig, quad: detect(c) || fullQuad(c.width, c.height), filter: 'magic', rot: 0 };
+  await renderPage(p); return p;
+}
+async function addPages(pages) {
+  let d = scanTarget ? await dbGet(scanTarget) : null;
+  const isNew = !d;
+  if (!d) { const t = Date.now(); d = { id: uid(), name: 'Pindai ' + new Date(t).toLocaleDateString('id-ID', { day: '2-digit', month: '2-digit', year: 'numeric' }).replace(/\//g, '-') + ' ' + new Date(t).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }).replace(/[.:]/g, '.'), created: t, pages: [] }; }
+  d.pages.push(...pages); d.updated = Date.now();
+  await dbPut(d);
+  doc = d; scanTarget = d.id;
+  toast(pages.length > 1 ? `${pages.length} halaman ditambahkan` : 'Halaman disimpan');
+  if (isNew) pendingOpen = d.id;
+  if (cur === 'doc') { renderDoc(); return; }
+  if (isNew && flow === 0) { pendingOpen = null; openDoc(d.id); return; }
+  endFlow();
+}
+
+/* ---------------- crop screen ---------------- */
+let C = null; // {src canvas, quad, rot, filter, page index or null, orig blob}
+async function beginCrop(blob, pageIndex, pushedAlready) {
+  busy(true);
+  try {
+    const bmp = await loadBitmap(blob), src = fit(bmp, MAXSRC);
+    const orig = pageIndex == null ? await toBlob(src, 0.9) : blob;
+    const p = pageIndex == null ? null : doc.pages[pageIndex];
+    C = { src, orig, idx: pageIndex, quad: p ? p.quad.map(o => ({ ...o })) : (detect(src) || fullQuad(src.width, src.height, 0.04)), rot: p ? p.rot || 0 : 0, filter: p ? p.filter : 'magic' };
+    busy(false);
+    if (!pushedAlready) flow++;
+    go('crop'); layoutCrop();
+  } catch (e) { busy(false); console.error(e); toast('Gambar nggak bisa dibuka'); }
+}
+function editPage(i) { flow = 0; scanTarget = doc.id; flow++; beginCrop(doc.pages[i].orig, i, true); }
+let view = { s: 1, ox: 0, oy: 0 };
+function layoutCrop() {
+  if (!C) return;
+  const st = $('#cStage'), W = st.clientWidth, H = st.clientHeight, pad = 26;
+  const s = Math.min((W - pad * 2) / C.src.width, (H - pad * 2) / C.src.height);
+  const dw = C.src.width * s, dh = C.src.height * s;
+  view = { s, ox: (W - dw) / 2, oy: (H - dh) / 2 };
+  const cv = $('#cImg'), dpr = devicePixelRatio || 1;
+  cv.width = Math.round(dw * dpr); cv.height = Math.round(dh * dpr);
+  Object.assign(cv.style, { width: dw + 'px', height: dh + 'px', left: view.ox + 'px', top: view.oy + 'px' });
+  const x = cv.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(C.src, 0, 0, cv.width, cv.height);
+  const svg = $('#cSvg'); Object.assign(svg.style, { left: 0, top: 0, width: W + 'px', height: H + 'px' });
+  drawQuad();
+}
+function drawQuad() {
+  const pts = C.quad.map(p => [p.x * view.s + view.ox, p.y * view.s + view.oy]);
+  const poly = pts.map(p => p.join(',')).join(' ');
+  $('#cSvg').innerHTML = `<polygon points="${poly}" fill="rgba(20,70,255,.18)" stroke="#3d6bff" stroke-width="2.5"/>` +
+    pts.map((p, i) => `<circle data-i="${i}" cx="${p[0]}" cy="${p[1]}" r="24" fill="transparent"/><circle cx="${p[0]}" cy="${p[1]}" r="11" fill="#fff" stroke="#1446ff" stroke-width="3" pointer-events="none"/>`).join('');
+}
+{
+  let drag = -1;
+  const st = $('#cStage'), loupe = $('#loupe'), lx = loupe.getContext('2d');
+  const near = (cx, cy) => {
+    let bi = -1, bd = 44 * 44;
+    C.quad.forEach((p, i) => { const dx = p.x * view.s + view.ox - cx, dy = p.y * view.s + view.oy - cy, d = dx * dx + dy * dy; if (d < bd) { bd = d; bi = i; } });
+    return bi;
+  };
+  const pos = e => { const r = st.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  st.addEventListener('pointerdown', e => {
+    if (!C) return; const [x, y] = pos(e); drag = near(x, y);
+    if (drag >= 0) { st.setPointerCapture(e.pointerId); move(x, y); }
+  });
+  st.addEventListener('pointermove', e => { if (drag >= 0) { const [x, y] = pos(e); move(x, y); } });
+  const up = () => { drag = -1; loupe.style.display = 'none'; };
+  st.addEventListener('pointerup', up); st.addEventListener('pointercancel', up);
+  function move(x, y) {
+    const W = C.src.width, H = C.src.height;
+    const p = C.quad[drag]; p.x = Math.min(W, Math.max(0, (x - view.ox) / view.s)); p.y = Math.min(H, Math.max(0, (y - view.oy) / view.s));
+    drawQuad();
+    // magnifier
+    loupe.style.display = 'block';
+    loupe.style.left = (x < st.clientWidth / 2 ? st.clientWidth - 132 : 12) + 'px';
+    const z = 3;
+    lx.fillStyle = '#000'; lx.fillRect(0, 0, 240, 240);
+    const half = 120 / (view.s * z) ;
+    lx.drawImage(C.src, p.x - half, p.y - half, half * 2, half * 2, 0, 0, 240, 240);
+    lx.strokeStyle = '#3d6bff'; lx.lineWidth = 3; lx.beginPath(); lx.moveTo(120, 96); lx.lineTo(120, 144); lx.moveTo(96, 120); lx.lineTo(144, 120); lx.stroke();
+  }
+}
+$('#cAuto').onclick = () => { const q = detect(C.src); if (q) { C.quad = q; drawQuad(); toast('Tepi dokumen terdeteksi'); } else toast('Tepi nggak ketemu, geser titiknya manual ya'); };
+$('#cFull').onclick = () => { C.quad = fullQuad(C.src.width, C.src.height); drawQuad(); };
+$('#cRot').onclick = () => {
+  const H = C.src.height;
+  C.src = rotate(C.src, 1);
+  // rotate quad 90° clockwise: (x,y) -> (H - y, x); keep order starting top-left
+  const q = C.quad.map(p => ({ x: H - p.y, y: p.x }));
+  C.quad = [q[3], q[0], q[1], q[2]];
+  C.rotatedSrc = true;
+  layoutCrop();
+};
+window.addEventListener('resize', () => { if (cur === 'crop') layoutCrop(); if (cur === 'edit') layoutEdit(); });
+
+/* ---------------- filter screen ---------------- */
+let E = null;
+$('#cNext').onclick = async () => {
+  if (polyArea(C.quad) < 100) { toast('Area terlalu kecil'); return; }
+  busy(true);
+  await new Promise(r => setTimeout(r, 30));
+  const prev = warp(C.src, C.quad, 1100);
+  E = { prev, rot: 0 };
+  busy(false);
+  flow++; go('edit'); buildChips(); layoutEdit();
+};
+function buildChips() {
+  const small = fit(E.prev, 140);
+  $('#chips').innerHTML = FILTERS.map(f => `<button data-f="${f.id}" class="${f.id === C.filter ? 'on' : ''}"><canvas width="124" height="124"></canvas>${f.name}</button>`).join('');
+  $('#chips').querySelectorAll('button').forEach(b => {
+    const c = applyFilter(small, b.dataset.f), cv = b.querySelector('canvas'), x = cv.getContext('2d');
+    const s = Math.max(124 / c.width, 124 / c.height); x.drawImage(c, (124 - c.width * s) / 2, (124 - c.height * s) / 2, c.width * s, c.height * s);
+    b.onclick = () => { C.filter = b.dataset.f; $('#chips').querySelectorAll('button').forEach(o => o.classList.toggle('on', o === b)); layoutEdit(); };
+  });
+}
+function layoutEdit() {
+  if (!E) return;
+  const img = rotate(applyFilter(E.prev, C.filter), E.rot);
+  const st = $('#eStage'), W = st.clientWidth, H = st.clientHeight, pad = 18;
+  const s = Math.min((W - pad * 2) / img.width, (H - pad * 2) / img.height), dw = img.width * s, dh = img.height * s;
+  const cv = $('#eImg'), dpr = devicePixelRatio || 1;
+  cv.width = Math.round(dw * dpr); cv.height = Math.round(dh * dpr);
+  Object.assign(cv.style, { width: dw + 'px', height: dh + 'px', left: (W - dw) / 2 + 'px', top: (H - dh) / 2 + 'px', boxShadow: '0 6px 24px #000' });
+  const x = cv.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(img, 0, 0, cv.width, cv.height);
+}
+$('#eRot').onclick = () => { E.rot = (E.rot + 1) % 4; layoutEdit(); };
+$('#eSave').onclick = async () => {
+  busy(true, 'Menyimpan…');
+  await new Promise(r => setTimeout(r, 30));
+  try {
+    // bake crop-screen rotation into the stored original so quad stays valid
+    const orig = C.rotatedSrc ? await toBlob(C.src, 0.9) : C.orig;
+    const p = { id: C.idx != null ? doc.pages[C.idx].id : uid(), orig, quad: C.quad, filter: C.filter, rot: E.rot };
+    await renderPage(p);
+    if (C.idx != null) {
+      doc.pages[C.idx] = p; await saveDoc();
+      busy(false); toast('Halaman diperbarui'); endFlow();
+    } else { busy(false); await addPages([p]); }
+  } catch (e) { busy(false); console.error(e); toast('Gagal menyimpan'); }
+  C = null; E = null;
+};
+
+/* ---------------- home buttons, install ---------------- */
+$('#scanHome').onclick = () => startScan(null);
+$('#impHome').onclick = () => { scanTarget = null; $('#fGal').click(); };
+let deferred = null;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferred = e; $('#inst').classList.add('on'); });
+$('#instBtn').onclick = async () => {
+  if (deferred) { deferred.prompt(); await deferred.userChoice.catch(() => {}); deferred = null; $('#inst').classList.remove('on'); }
+  else toast('Di Safari: tekan tombol Bagikan lalu "Tambah ke Layar Utama"');
+};
+const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+if (!standalone && /iphone|ipad|ipod/i.test(navigator.userAgent)) { $('#instTxt').textContent = 'Pasang di iPhone: Bagikan → Tambah ke Layar Utama'; $('#instBtn').hidden = true; $('#inst').classList.add('on'); }
+window.addEventListener('appinstalled', () => { $('#inst').classList.remove('on'); toast('Pindai terpasang'); });
+if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+
+openDB().then(renderHome).catch(() => { $('#docs').innerHTML = '<div class="empty">Penyimpanan browser nggak tersedia, dokumen nggak bisa disimpan.</div>'; });
+
+window.__pindai = { detect, warp, applyFilter, makePdf, fullQuad, homography };
+}

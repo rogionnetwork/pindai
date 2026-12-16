@@ -1,0 +1,17 @@
+{
+  "name": "Pindai – Scanner Dokumen",
+  "short_name": "Pindai",
+  "description": "Pindai dokumen pakai kamera, potong otomatis, filter, simpan jadi PDF.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#1446ff",
+  "theme_color": "#1446ff",
+  "lang": "id",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
