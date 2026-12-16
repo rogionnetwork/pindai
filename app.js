@@ -406,6 +406,7 @@ async function renderView() {
   vIdx = Math.max(0, Math.min(vIdx, n - 1));
   freeUrls();
   $('#vTitle').textContent = `Halaman ${vIdx + 1} dari ${n}`;
+  zReset(false);
   $('#vImg').src = objUrl(doc.pages[vIdx].out);
   $('#vPrev').hidden = vIdx === 0; $('#vNext').hidden = vIdx === n - 1;
   $('#vLeft').disabled = vIdx === 0; $('#vRight').disabled = vIdx === n - 1;
@@ -413,12 +414,87 @@ async function renderView() {
 const step = d => { const n = doc ? doc.pages.length : 0; if (vIdx + d >= 0 && vIdx + d < n) { vIdx += d; renderView(); } };
 $('#vPrev').onclick = () => step(-1);
 $('#vNext').onclick = () => step(1);
+/* pinch zoom, pan, double tap; swipe changes page when not zoomed */
+const Z = { s: 1, x: 0, y: 0 };
+function zApply(anim) {
+  const im = $('#vImg');
+  im.style.transition = anim ? 'transform .22s ease-out' : 'none';
+  im.style.transform = `translate(${Z.x}px,${Z.y}px) scale(${Z.s})`;
+  const zoomed = Z.s > 1.01;
+  $('#vReset').hidden = !zoomed;
+  $('#vPrev').style.visibility = $('#vNext').style.visibility = zoomed ? 'hidden' : '';
+}
+function zClamp() {
+  const im = $('#vImg'), W = im.offsetWidth, H = im.offsetHeight;
+  // the picture inside the box (object-fit: contain)
+  const iw = im.naturalWidth || W, ih = im.naturalHeight || H, f = Math.min(W / iw, H / ih);
+  const cw = iw * f * Z.s, ch = ih * f * Z.s, ox = (W - iw * f) / 2 * Z.s, oy = (H - ih * f) / 2 * Z.s;
+  // keep the picture covering the box where it can, centred where it is smaller
+  Z.x = cw <= W ? (W - cw) / 2 - ox : Math.min(-ox, Math.max(W - cw - ox, Z.x));
+  Z.y = ch <= H ? (H - ch) / 2 - oy : Math.min(-oy, Math.max(H - ch - oy, Z.y));
+}
+function zReset(anim) { Z.s = 1; Z.x = 0; Z.y = 0; zApply(anim); }
+function zTo(s, px, py, anim) { // zoom to scale s keeping box point (px,py) fixed
+  const lx = (px - Z.x) / Z.s, ly = (py - Z.y) / Z.s;
+  Z.s = s; Z.x = px - lx * s; Z.y = py - ly * s; zClamp(); zApply(anim);
+}
+$('#vReset').onclick = () => zReset(true);
 {
-  let sx = null;
-  const st = $('#vStage');
-  st.addEventListener('pointerdown', e => { if (!e.target.closest('.vnav')) sx = e.clientX; });
-  st.addEventListener('pointerup', e => { if (sx == null) return; const dx = e.clientX - sx; sx = null; if (Math.abs(dx) > 60) step(dx < 0 ? 1 : -1); });
-  st.addEventListener('pointercancel', () => { sx = null; });
+  const st = $('#vStage'), pts = new Map();
+  let pinch = null, pan = null, lastTap = 0, lastTapAt = null, wasPinch = false;
+  const local = e => { const r = $('#vImg').parentElement.getBoundingClientRect(); return { x: e.clientX - r.left - 14, y: e.clientY - r.top - 14 }; };
+  st.addEventListener('pointerdown', e => {
+    if (e.target.closest('.vnav,.vreset')) return;
+    try { st.setPointerCapture(e.pointerId); } catch (_) {}
+    pts.set(e.pointerId, local(e));
+    if (pts.size === 2) {
+      const [a, b] = [...pts.values()];
+      pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, s: Z.s, lx: ((a.x + b.x) / 2 - Z.x) / Z.s, ly: ((a.y + b.y) / 2 - Z.y) / Z.s };
+      pan = null; wasPinch = true;
+    } else if (pts.size === 1) {
+      const p = pts.get(e.pointerId);
+      pan = { x0: p.x, y0: p.y, zx: Z.x, zy: Z.y, t: performance.now() }; wasPinch = false;
+    }
+  });
+  st.addEventListener('pointermove', e => {
+    if (!pts.has(e.pointerId)) return;
+    pts.set(e.pointerId, local(e));
+    if (pinch && pts.size >= 2) {
+      const [a, b] = [...pts.values()], d = Math.hypot(a.x - b.x, a.y - b.y);
+      Z.s = Math.min(6, Math.max(0.6, pinch.s * d / pinch.d));
+      Z.x = (a.x + b.x) / 2 - pinch.lx * Z.s; Z.y = (a.y + b.y) / 2 - pinch.ly * Z.s;
+      zApply(false);
+    } else if (pan && Z.s > 1.01) {
+      const p = pts.get(e.pointerId);
+      Z.x = pan.zx + p.x - pan.x0; Z.y = pan.zy + p.y - pan.y0; zClamp(); zApply(false);
+    }
+  });
+  const end = e => {
+    if (!pts.has(e.pointerId)) return;
+    const p = pts.get(e.pointerId); pts.delete(e.pointerId);
+    if (pinch) {
+      if (pts.size < 2) {
+        pinch = null;
+        if (Z.s < 1.05) zReset(true); else { zClamp(); zApply(true); }
+        // the finger left on screen continues as a pan
+        if (pts.size === 1) { const q = [...pts.values()][0]; pan = { x0: q.x, y0: q.y, zx: Z.x, zy: Z.y, t: performance.now() }; }
+      }
+      return;
+    }
+    if (!pan || e.type === 'pointercancel') { pan = null; return; }
+    const dx = p.x - pan.x0, dy = p.y - pan.y0, moved = Math.hypot(dx, dy), now = performance.now();
+    pan = null;
+    if (wasPinch) return;
+    if (moved < 10) { // a tap: double tap toggles zoom
+      if (now - lastTap < 300 && lastTapAt && Math.hypot(p.x - lastTapAt.x, p.y - lastTapAt.y) < 40) {
+        lastTap = 0;
+        if (Z.s > 1.01) zReset(true); else zTo(2.5, p.x, p.y, true);
+      } else { lastTap = now; lastTapAt = p; }
+      return;
+    }
+    if (Z.s <= 1.01 && Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy)) step(dx < 0 ? 1 : -1);
+  };
+  st.addEventListener('pointerup', end); st.addEventListener('pointercancel', end);
 }
 document.addEventListener('keydown', e => { if (cur === 'view' && !$('#mask').classList.contains('on')) { if (e.key === 'ArrowLeft') step(-1); if (e.key === 'ArrowRight') step(1); } });
 $('#vEdit').onclick = () => editPage(vIdx);
