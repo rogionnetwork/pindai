@@ -818,42 +818,7 @@ function lineScore(E, a, b) {
   const main = pos >= neg ? pos : neg, other = pos >= neg ? neg : pos, cov = (pos >= neg ? np : nn) / cnt;
   return Math.max(0, (main - other * 0.5) / cnt) * cov * cov;
 }
-const SNAP_MIN = 10;
-// corner snap: the point near p where two straight edges meet. Each arm points roughly at
-// a neighbouring corner but may tilt (neighbours are often still off), searched coarse then fine.
-function snapCorner(p, prev, next) {
-  const E = edgeMap(), R = 22 / view.s, L = 90 / view.s;
-  const armAt = (q, o, a0, span, step) => {
-    const l = Math.min(L, Math.hypot(o.x - q.x, o.y - q.y));
-    let b = 0, ba = a0;
-    for (let da = -span; da <= span + 1e-6; da += step) {
-      const a = a0 + da, sc = lineScore(E, q, { x: q.x + Math.cos(a) * l, y: q.y + Math.sin(a) * l });
-      if (sc > b) { b = sc; ba = a; }
-    }
-    return [b, ba];
-  };
-  const inside = q => q.x >= 0 && q.y >= 0 && q.x <= C.src.width && q.y <= C.src.height;
-  const score = (s1, s2, q) => Math.min(s1, s2) < SNAP_MIN ? -1 : s1 + s2 - Math.hypot(q.x - p.x, q.y - p.y) * view.s * 0.12;
-  // coarse
-  const a1 = Math.atan2(prev.y - p.y, prev.x - p.x), a2 = Math.atan2(next.y - p.y, next.x - p.x);
-  let best = null, bs = 0, g1 = a1, g2 = a2;
-  const cs = R / 5;
-  for (let dy = -R; dy <= R + 1e-6; dy += cs) for (let dx = -R; dx <= R + 1e-6; dx += cs) {
-    const q = { x: p.x + dx, y: p.y + dy }; if (!inside(q)) continue;
-    const [s1, b1] = armAt(q, prev, a1, 0.7, 0.1); if (s1 < SNAP_MIN) continue;
-    const [s2, b2] = armAt(q, next, a2, 0.7, 0.1);
-    const sc = score(s1, s2, q); if (sc > bs) { bs = sc; best = q; g1 = b1; g2 = b2; }
-  }
-  if (!best) return null;
-  // fine
-  const c0 = best, fs = cs / 4;
-  for (let dy = -cs; dy <= cs + 1e-6; dy += fs) for (let dx = -cs; dx <= cs + 1e-6; dx += fs) {
-    const q = { x: c0.x + dx, y: c0.y + dy }; if (!inside(q)) continue;
-    const [s1, b1] = armAt(q, prev, g1, 0.1, 0.025), [s2, b2] = armAt(q, next, g2, 0.1, 0.025);
-    const sc = score(s1, s2, q); if (sc > bs) { bs = sc; best = q; }
-  }
-  return best;
-} // mean contrast (grey levels) a line needs before we snap to it
+const SNAP_MIN = 10; // mean contrast (grey levels) a line needs before we snap to it
 {
   let drag = -1, start = null;
   const st = $('#cStage'), loupe = $('#loupe'), lx = loupe.getContext('2d');
@@ -880,9 +845,7 @@ function snapCorner(p, prev, next) {
     let look;
     if (drag < 4) {
       const p = C.quad[drag]; p.x = (x - view.ox) / view.s; p.y = (y - view.oy) / view.s; clamp(p);
-      // snap: look nearby for the spot where two straight edges meet
-      const best = snapCorner(p, C.quad[(drag + 3) % 4], C.quad[(drag + 1) % 4]);
-      if (best) { p.x = best.x; p.y = best.y; }
+      // corners follow the finger exactly (no snap); only side handles snap
       look = p;
     } else {
       // side handle: slide the whole side straight in/out, both corners together
