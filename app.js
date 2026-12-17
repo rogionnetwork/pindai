@@ -122,11 +122,13 @@ function rotate(c, n) {
 }
 
 /* ---------------- document edge detection ---------------- */
-// Downscale, blur, Otsu threshold, largest bright blob, then its 4 extreme corners.
-function detect(src) {
+// Downscale, blur, try several brightness thresholds; for each, fill holes and keep the
+// component that looks most like a sheet (big, rectangular, not touching the frame).
+// Then each side is pulled onto the strongest straight edge nearby.
+function detect(src, refine = true) {
   const W = src.width || src.videoWidth, H = src.height || src.videoHeight;
   if (!W || !H) return null;
-  const s = Math.min(1, 300 / Math.max(W, H)), w = Math.max(8, Math.round(W * s)), h = Math.max(8, Math.round(H * s));
+  const s = Math.min(1, 360 / Math.max(W, H)), w = Math.max(8, Math.round(W * s)), h = Math.max(8, Math.round(H * s));
   const c = canvas(w, h), x = c.getContext('2d', { willReadFrequently: true });
   x.filter = 'blur(2px)'; x.drawImage(src, 0, 0, w, h);
   const d = x.getImageData(0, 0, w, h).data, n = w * h, g = new Uint8Array(n), hist = new Uint32Array(256);
@@ -138,32 +140,78 @@ function detect(src) {
     sB += i * hist[i]; const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) ** 2;
     if (v > best) { best = v; t = i; }
   }
-  const lab = new Int32Array(n), stack = new Int32Array(n);
-  let bestLab = 0, bestArea = 0, cur = 0;
-  for (let i = 0; i < n; i++) {
-    if (g[i] <= t || lab[i]) continue;
-    cur++; let sp = 0, area = 0; stack[sp++] = i; lab[i] = cur;
+  let acc = 0, p97 = 255; for (let i = 0; i < 256; i++) { acc += hist[i]; if (acc >= n * 0.97) { p97 = i; break; } }
+  const ths = [t]; for (const f of [0.25, 0.5, 0.75]) { const v = Math.round(t + (p97 - t) * f); if (v > ths[ths.length - 1] + 3) ths.push(v); }
+  const out = new Uint8Array(n), lab = new Int32Array(n), stack = new Int32Array(n);
+  let bestQ = null, bestSc = 0;
+  for (const th of ths) {
+    // outside = dark pixels reachable from the frame; everything else is sheet (holes filled)
+    out.fill(0); let sp = 0;
+    const seed = i => { if (!out[i] && g[i] <= th) { out[i] = 1; stack[sp++] = i; } };
+    for (let X = 0; X < w; X++) { seed(X); seed((h - 1) * w + X); }
+    for (let y = 0; y < h; y++) { seed(y * w); seed(y * w + w - 1); }
     while (sp) {
-      const p = stack[--sp]; area++; const px = p % w, py = (p / w) | 0;
-      if (px > 0 && !lab[p - 1] && g[p - 1] > t) { lab[p - 1] = cur; stack[sp++] = p - 1; }
-      if (px < w - 1 && !lab[p + 1] && g[p + 1] > t) { lab[p + 1] = cur; stack[sp++] = p + 1; }
-      if (py > 0 && !lab[p - w] && g[p - w] > t) { lab[p - w] = cur; stack[sp++] = p - w; }
-      if (py < h - 1 && !lab[p + w] && g[p + w] > t) { lab[p + w] = cur; stack[sp++] = p + w; }
+      const p = stack[--sp], px = p % w;
+      if (px > 0) seed(p - 1); if (px < w - 1) seed(p + 1); if (p >= w) seed(p - w); if (p < n - w) seed(p + w);
     }
-    if (area > bestArea) { bestArea = area; bestLab = cur; }
+    lab.fill(0); let cur = 0;
+    for (let i = 0; i < n; i++) {
+      if (out[i] || lab[i]) continue;
+      cur++; sp = 0; stack[sp++] = i; lab[i] = cur;
+      let area = 0, edge = 0, a = Infinity, b = -Infinity, cc = -Infinity, dd = Infinity, tl, tr, br, bl;
+      while (sp) {
+        const p = stack[--sp], px = p % w, py = (p / w) | 0; area++;
+        if (px === 0 || py === 0 || px === w - 1 || py === h - 1) edge++;
+        const s1 = px + py, s2 = px - py;
+        if (s1 < a) { a = s1; tl = [px, py]; } if (s1 > b) { b = s1; br = [px, py]; }
+        if (s2 > cc) { cc = s2; tr = [px, py]; } if (s2 < dd) { dd = s2; bl = [px, py]; }
+        if (px > 0 && !out[p - 1] && !lab[p - 1]) { lab[p - 1] = cur; stack[sp++] = p - 1; }
+        if (px < w - 1 && !out[p + 1] && !lab[p + 1]) { lab[p + 1] = cur; stack[sp++] = p + 1; }
+        if (py > 0 && !out[p - w] && !lab[p - w]) { lab[p - w] = cur; stack[sp++] = p - w; }
+        if (py < h - 1 && !out[p + w] && !lab[p + w]) { lab[p + w] = cur; stack[sp++] = p + w; }
+      }
+      if (area < n * 0.06 || area > n * 0.97) continue;
+      const q = [tl, tr, br, bl].map(p => ({ x: p[0] + 0.5, y: p[1] + 0.5 }));
+      const qa = polyArea(q); if (qa < n * 0.06) continue;
+      const rect = Math.min(1, area / qa); if (rect < 0.8) continue;
+      let sc = area * rect ** 4;
+      if (edge > (w + h) * 0.15) sc *= 0.35; // spills over the frame: probably background
+      if (sc > bestSc) { bestSc = sc; bestQ = q; }
+    }
   }
-  if (bestArea < n * 0.08 || bestArea > n * 0.97) return null;
-  let tl, tr, br, bl, a = Infinity, b = -Infinity, cc = -Infinity, dd = Infinity;
-  for (let i = 0; i < n; i++) {
-    if (lab[i] !== bestLab) continue;
-    const px = i % w, py = (i / w) | 0, s1 = px + py, s2 = px - py;
-    if (s1 < a) { a = s1; tl = [px, py]; } if (s1 > b) { b = s1; br = [px, py]; }
-    if (s2 > cc) { cc = s2; tr = [px, py]; } if (s2 < dd) { dd = s2; bl = [px, py]; }
+  if (!bestQ) return null;
+  let q = bestQ.map(p => ({ x: p.x / s, y: p.y / s }));
+  if (refine && src.getContext) q = refineQuad(src, q);
+  return polyArea(q) > W * H * 0.06 ? q : null;
+}
+// pull every side of q onto the strongest straight edge near it (each end may move on its own),
+// then put the corners where the refined sides cross
+function refineQuad(src, q) {
+  const E = edgeMapOf(src), diag = Math.hypot(src.width, src.height), R = diag * 0.01, st = Math.max(0.6 / E.k, R / 10);
+  const lines = [];
+  for (let k = 0; k < 4; k++) {
+    const a = q[k], b = q[(k + 1) % 4], L = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+    const nx = -(b.y - a.y) / L, ny = (b.x - a.x) / L;
+    let bs = SNAP_MIN, ba = a, bb = b;
+    for (let o1 = -R; o1 <= R + 1e-6; o1 += st) for (let o2 = -R; o2 <= R + 1e-6; o2 += st) {
+      const A = { x: a.x + nx * o1, y: a.y + ny * o1 }, B = { x: b.x + nx * o2, y: b.y + ny * o2 };
+      const sc = lineScore(E, A, B) - (Math.abs(o1) + Math.abs(o2)) / R * 4;
+      if (sc > bs) { bs = sc; ba = A; bb = B; }
+    }
+    lines.push([ba, bb]);
   }
-  // pull corners ~1.2% toward the centre so the table edge doesn't leak in
-  const mx = (tl[0] + tr[0] + br[0] + bl[0]) / 4, my = (tl[1] + tr[1] + br[1] + bl[1]) / 4;
-  const q = [tl, tr, br, bl].map(p => ({ x: (p[0] + (mx - p[0]) * 0.012 + 0.5) / s, y: (p[1] + (my - p[1]) * 0.012 + 0.5) / s }));
-  return polyArea(q) > W * H * 0.08 ? q : null;
+  const cross = ([p1, p2], [p3, p4]) => {
+    const d = (p1.x - p2.x) * (p3.y - p4.y) - (p1.y - p2.y) * (p3.x - p4.x); if (Math.abs(d) < 1e-6) return null;
+    const u = p1.x * p2.y - p1.y * p2.x, v = p3.x * p4.y - p3.y * p4.x;
+    return { x: (u * (p3.x - p4.x) - (p1.x - p2.x) * v) / d, y: (u * (p3.y - p4.y) - (p1.y - p2.y) * v) / d };
+  };
+  const r = [];
+  for (let k = 0; k < 4; k++) {
+    const p = cross(lines[(k + 3) % 4], lines[k]);
+    if (!p || Math.hypot(p.x - q[k].x, p.y - q[k].y) > R * 3) return q;
+    r.push({ x: Math.min(src.width, Math.max(0, p.x)), y: Math.min(src.height, Math.max(0, p.y)) });
+  }
+  return r;
 }
 function polyArea(q) { let s = 0; for (let i = 0; i < 4; i++) { const a = q[i], b = q[(i + 1) % 4]; s += a.x * b.y - b.x * a.y; } return Math.abs(s / 2); }
 const fullQuad = (W, H, m = 0) => [{ x: W * m, y: H * m }, { x: W * (1 - m), y: H * m }, { x: W * (1 - m), y: H * (1 - m) }, { x: W * m, y: H * (1 - m) }];
@@ -647,7 +695,7 @@ function sendDialog(list, after) {
 }
 
 /* ---------------- camera ---------------- */
-let stream = null, liveT = 0, scanTarget = null;
+let stream = null, scanTarget = null;
 const vid = $('#vid'), ov = $('#ov');
 function startScan(target) { scanTarget = target; flow++; go('cam'); startCam(); }
 async function startCam() {
@@ -660,12 +708,10 @@ async function startCam() {
     vid.srcObject = stream; await vid.play().catch(() => {});
     const tr = stream.getVideoTracks()[0], caps = tr.getCapabilities ? tr.getCapabilities() : {};
     $('#torch').hidden = !caps.torch; torchOn = false;
-    liveLoop();
   } catch (e) { camFail(e.name === 'NotAllowedError' ? 'Izin kamera ditolak. Izinkan kamera di pengaturan browser, atau pakai kamera HP di bawah.' : 'Kamera nggak bisa dibuka di sini.'); }
 }
 function camFail(t) { $('#camErrTxt').textContent = t; $('#camErr').classList.add('on'); }
 function stopCam() {
-  clearTimeout(liveT);
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null; vid.srcObject = null;
   ov.getContext('2d').clearRect(0, 0, ov.width, ov.height);
@@ -675,21 +721,6 @@ $('#torch').onclick = async () => {
   if (!stream) return; torchOn = !torchOn;
   try { await stream.getVideoTracks()[0].applyConstraints({ advanced: [{ torch: torchOn }] }); $('#torch').style.color = torchOn ? 'var(--acc)' : ''; } catch (_) {}
 };
-function liveLoop() {
-  if (!stream || cur !== 'cam') return;
-  const vw = vid.videoWidth, vh = vid.videoHeight, r = ov.getBoundingClientRect(), dpr = devicePixelRatio || 1;
-  if (ov.width !== Math.round(r.width * dpr)) { ov.width = Math.round(r.width * dpr); ov.height = Math.round(r.height * dpr); }
-  const x = ov.getContext('2d'); x.clearRect(0, 0, ov.width, ov.height);
-  if (vw) {
-    const q = detect(vid);
-    if (q) {
-      const s = Math.max(ov.width / vw, ov.height / vh), ox = (ov.width - vw * s) / 2, oy = (ov.height - vh * s) / 2;
-      x.beginPath(); q.forEach((p, i) => x[i ? 'lineTo' : 'moveTo'](p.x * s + ox, p.y * s + oy)); x.closePath();
-      x.fillStyle = 'rgba(20,70,255,.22)'; x.fill(); x.lineWidth = 3 * dpr; x.strokeStyle = '#3d6bff'; x.stroke();
-    }
-  }
-  liveT = setTimeout(liveLoop, 350);
-}
 $('#camClose').onclick = () => history.back();
 $('#shutter').onclick = async () => {
   if (!stream || !vid.videoWidth) return;
@@ -777,13 +808,15 @@ function drawQuad(active = -1) {
     m.map((p, k) => `<rect x="-17" y="-7" width="34" height="14" rx="7" transform="translate(${p.x} ${p.y}) rotate(${p.ang})" fill="${active === k + 4 ? '#ffc400' : '#fff'}" stroke="#1446ff" stroke-width="3"/>`).join('') +
     c.map((p, i) => `<circle cx="${p.x}" cy="${p.y}" r="11" fill="${active === i ? '#ffc400' : '#fff'}" stroke="#1446ff" stroke-width="3"/>`).join('');
 }
-/* edge map of the crop image, for snapping handles onto real edges */
-function edgeMap() {
-  if (C.edge && C.edge.src === C.src) return C.edge;
-  const k = Math.min(1, 520 / Math.max(C.src.width, C.src.height));
-  const w = Math.max(8, Math.round(C.src.width * k)), h = Math.max(8, Math.round(C.src.height * k));
+/* edge map of an image, for snapping lines onto real edges */
+const edgeCache = new WeakMap();
+const edgeMap = () => edgeMapOf(C.src);
+function edgeMapOf(src) {
+  if (edgeCache.has(src)) return edgeCache.get(src);
+  const k = Math.min(1, 520 / Math.max(src.width, src.height));
+  const w = Math.max(8, Math.round(src.width * k)), h = Math.max(8, Math.round(src.height * k));
   const cv = canvas(w, h), x = cv.getContext('2d', { willReadFrequently: true });
-  x.imageSmoothingQuality = 'high'; x.drawImage(C.src, 0, 0, w, h);
+  x.imageSmoothingQuality = 'high'; x.drawImage(src, 0, 0, w, h);
   const d = x.getImageData(0, 0, w, h).data, g = new Float32Array(w * h);
   for (let i = 0; i < w * h; i++) g[i] = 0.3 * d[i * 4] + 0.59 * d[i * 4 + 1] + 0.11 * d[i * 4 + 2];
   const gx = new Float32Array(w * h), gy = new Float32Array(w * h);
@@ -792,7 +825,7 @@ function edgeMap() {
     gx[i] = (g[i - w + 1] + 2 * g[i + 1] + g[i + w + 1] - g[i - w - 1] - 2 * g[i - 1] - g[i + w - 1]) / 4;
     gy[i] = (g[i + w - 1] + 2 * g[i + w] + g[i + w + 1] - g[i - w - 1] - 2 * g[i - w] - g[i - w + 1]) / 4;
   }
-  return (C.edge = { src: C.src, k, w, h, gx, gy });
+  const E = { k, w, h, gx, gy }; edgeCache.set(src, E); return E;
 }
 // how well the segment a-b (image px) sits on one continuous straight edge.
 // Mean contrast across the line, weighted by how much of the line is actually on the edge,
