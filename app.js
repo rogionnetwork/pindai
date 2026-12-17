@@ -128,6 +128,7 @@ function rotate(c, n) {
 function detect(src, refine = true) {
   const W = src.width || src.videoWidth, H = src.height || src.videoHeight;
   if (!W || !H) return null;
+  if (src.getContext) { const q = detectLines(src); if (q) return refine ? refineQuad(src, q) : q; }
   const s = Math.min(1, 360 / Math.max(W, H)), w = Math.max(8, Math.round(W * s)), h = Math.max(8, Math.round(H * s));
   const c = canvas(w, h), x = c.getContext('2d', { willReadFrequently: true });
   x.filter = 'blur(2px)'; x.drawImage(src, 0, 0, w, h);
@@ -183,6 +184,88 @@ function detect(src, refine = true) {
   let q = bestQ.map(p => ({ x: p.x / s, y: p.y / s }));
   if (refine && src.getContext) q = refineQuad(src, q);
   return polyArea(q) > W * H * 0.06 ? q : null;
+}
+// Line-based detection (works when the sheet is as bright as what it lies on, e.g. white tiles):
+// Hough transform of the edge map keeps edge polarity, so a sheet's border (one step edge) is told
+// apart from grout or table lines (dark line = two opposite edges). Every top/bottom/left/right
+// combination of strong lines is scored by how fully each side lies on an edge and whether all
+// four sides have the same inside-vs-outside contrast.
+function detectLines(src) {
+  const E = edgeMapOf(src), { w, h, gx, gy, g } = E, NT = 180, diag = Math.hypot(w, h), RS = 2, NR = Math.ceil(2 * diag / RS) + 2;
+  const cs = new Float32Array(NT), sn = new Float32Array(NT);
+  for (let i = 0; i < NT; i++) { cs[i] = Math.cos(i * 2 * Math.PI / NT); sn[i] = Math.sin(i * 2 * Math.PI / NT); }
+  const acc = new Float32Array(NT * NR);
+  for (let y = 2; y < h - 2; y++) for (let x = 2; x < w - 2; x++) {
+    const i = y * w + x, ax = gx[i], ay = gy[i], m = Math.hypot(ax, ay); if (m < 4) continue;
+    const b = Math.round((Math.atan2(ay, ax) + 2 * Math.PI) % (2 * Math.PI) / (2 * Math.PI) * NT), wv = Math.min(m, 60);
+    for (let d = -1; d <= 1; d++) {
+      const ti = (b + d + NT) % NT, r = Math.round((x * cs[ti] + y * sn[ti] + diag) / RS);
+      acc[ti * NR + r] += wv;
+    }
+  }
+  // peaks
+  const peaks = [], minV = 12 * Math.min(w, h) * 0.12;
+  for (let ti = 0; ti < NT; ti++) for (let r = 1; r < NR - 1; r++) {
+    const v = acc[ti * NR + r]; if (v < minV) continue;
+    let ok = true;
+    for (let dt = -3; dt <= 3 && ok; dt++) for (let dr = -3; dr <= 3; dr++) {
+      if (!dt && !dr) continue; const tj = (ti + dt + NT) % NT, rj = r + dr; if (rj < 0 || rj >= NR) continue;
+      const u = acc[tj * NR + rj]; if (u > v || (u === v && (dt < 0 || (dt === 0 && dr < 0)))) { ok = false; break; }
+    }
+    if (ok) peaks.push({ ti, r: r * RS - diag, v });
+  }
+  peaks.sort((a, b) => b.v - a.v);
+  const Hs = [], Vs = [];
+  for (const p of peaks.slice(0, 120)) {
+    const L = { c: cs[p.ti], s: sn[p.ti], r: p.r };
+    if (Math.abs(L.s) >= Math.abs(L.c)) { L.m = (L.r - w / 2 * L.c) / L.s; if (Hs.length < 32) Hs.push(L); }
+    else { L.m = (L.r - h / 2 * L.s) / L.c; if (Vs.length < 32) Vs.push(L); }
+  }
+  const X = (A, B) => { const d = A.c * B.s - A.s * B.c; if (Math.abs(d) < 1e-6) return null; return { x: (A.r * B.s - A.s * B.r) / d, y: (A.c * B.r - A.r * B.c) / d }; };
+  const inside = p => p && p.x > -w * 0.03 && p.x < w * 1.03 && p.y > -h * 0.03 && p.y < h * 1.03;
+  const gray = (x, y) => { x = Math.round(x); y = Math.round(y); return x < 0 || y < 0 || x >= w || y >= h ? NaN : g[y * w + x]; };
+  const toSrc = p => ({ x: p.x / E.k, y: p.y / E.k });
+  const sideCache = new Map();
+  const side = (a, b, cx, cy, key) => {
+    if (sideCache.has(key)) return sideCache.get(key);
+    const ls = lineScore(E, toSrc(a), toSrc(b));
+    const L = Math.hypot(b.x - a.x, b.y - a.y) || 1; let nx = -(b.y - a.y) / L, ny = (b.x - a.x) / L;
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2; if ((cx - mx) * nx + (cy - my) * ny < 0) { nx = -nx; ny = -ny; }
+    let si = 0, so = 0, n = 0, thin = 0;
+    for (let k = 1; k < 24; k++) {
+      const t = k / 24, px = a.x + (b.x - a.x) * t, py = a.y + (b.y - a.y) * t;
+      const vi = gray(px + nx * 5, py + ny * 5), vo = gray(px - nx * 5, py - ny * 5);
+      if (vi !== vi || vo !== vo) continue;
+      si += vi; so += vo; n++;
+      // a printed/grout line: the middle is darker than both sides
+      let vc = 255; for (let o = -2; o <= 2; o++) { const v = gray(px + nx * o, py + ny * o); if (v < vc) vc = v; }
+      if (vc < Math.min(vi, vo) - 12) thin++;
+    }
+    const r = { ls, diff: n > 4 ? (si - so) / n : 0, thin: n ? thin / n : 1 };
+    sideCache.set(key, r); return r;
+  };
+  let best = null, bs = 0;
+  for (let i = 0; i < Hs.length; i++) for (let j = 0; j < Hs.length; j++) {
+    const T = Hs[i], B = Hs[j]; if (B.m - T.m < h * 0.15) continue;
+    for (let k = 0; k < Vs.length; k++) for (let l = 0; l < Vs.length; l++) {
+      const Lf = Vs[k], Rt = Vs[l]; if (Rt.m - Lf.m < w * 0.15) continue;
+      const q = [X(T, Lf), X(T, Rt), X(B, Rt), X(B, Lf)];
+      if (!q.every(inside)) continue;
+      const area = polyArea(q); if (area < w * h * 0.08) continue;
+      let sg = 0; for (let m = 0; m < 4; m++) { const a = q[m], b = q[(m + 1) % 4], c = q[(m + 2) % 4]; const cr = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x); if (!sg) sg = Math.sign(cr); else if (Math.sign(cr) !== sg) { sg = 0; break; } }
+      if (!sg) continue;
+      const cx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4, cy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4;
+      const S = [side(q[0], q[1], cx, cy, `t${i},${k},${l}`), side(q[1], q[2], cx, cy, `r${l},${i},${j}`), side(q[2], q[3], cx, cy, `b${j},${k},${l}`), side(q[3], q[0], cx, cy, `l${k},${i},${j}`)];
+      const mn = Math.min(...S.map(s => s.ls)); if (mn < 5) continue;
+      // each side must be a step (inside brighter or darker than outside, all the same way), not a thin line
+      const step = s => Math.abs(s.diff) >= Math.max(3, 0.35 * s.ls) && s.thin < 0.35;
+      if (!(S.every(s => s.diff > 0) || S.every(s => s.diff < 0)) || !S.every(step)) continue;
+      const sc = (S.reduce((t, s) => t + s.ls, 0) + 2 * mn) * (0.25 + 0.75 * Math.min(1, area / (w * h * 0.3)));
+      if (sc > bs) { bs = sc; best = q; }
+    }
+  }
+  if (!best || bs < 40) return null;
+  return best.map(p => ({ x: Math.min(src.width, Math.max(0, p.x / E.k)), y: Math.min(src.height, Math.max(0, p.y / E.k)) }));
 }
 // pull every side of q onto the strongest straight edge near it (each end may move on its own),
 // then put the corners where the refined sides cross
@@ -825,7 +908,7 @@ function edgeMapOf(src) {
     gx[i] = (g[i - w + 1] + 2 * g[i + 1] + g[i + w + 1] - g[i - w - 1] - 2 * g[i - 1] - g[i + w - 1]) / 4;
     gy[i] = (g[i + w - 1] + 2 * g[i + w] + g[i + w + 1] - g[i - w - 1] - 2 * g[i - w] - g[i - w + 1]) / 4;
   }
-  const E = { k, w, h, gx, gy }; edgeCache.set(src, E); return E;
+  const E = { k, w, h, gx, gy, g }; edgeCache.set(src, E); return E;
 }
 // how well the segment a-b (image px) sits on one continuous straight edge.
 // Mean contrast across the line, weighted by how much of the line is actually on the edge,
