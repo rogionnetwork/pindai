@@ -191,14 +191,14 @@ function detect(src, refine = true) {
 // combination of strong lines is scored by how fully each side lies on an edge and whether all
 // four sides have the same inside-vs-outside contrast.
 function detectLines(src) {
-  const E = edgeMapOf(src), { w, h, gx, gy, g } = E, NT = 180, diag = Math.hypot(w, h), RS = 2, NR = Math.ceil(2 * diag / RS) + 2;
+  const E = edgeMapOf(src), { w, h, gx, gy, g } = E, NT = 360, diag = Math.hypot(w, h), RS = 2, NR = Math.ceil(2 * diag / RS) + 2;
   const cs = new Float32Array(NT), sn = new Float32Array(NT);
   for (let i = 0; i < NT; i++) { cs[i] = Math.cos(i * 2 * Math.PI / NT); sn[i] = Math.sin(i * 2 * Math.PI / NT); }
   const acc = new Float32Array(NT * NR);
   for (let y = 2; y < h - 2; y++) for (let x = 2; x < w - 2; x++) {
     const i = y * w + x, ax = gx[i], ay = gy[i], m = Math.hypot(ax, ay); if (m < 4) continue;
     const b = Math.round((Math.atan2(ay, ax) + 2 * Math.PI) % (2 * Math.PI) / (2 * Math.PI) * NT), wv = Math.min(m, 60);
-    for (let d = -1; d <= 1; d++) {
+    for (let d = -2; d <= 2; d++) {
       const ti = (b + d + NT) % NT, r = Math.round((x * cs[ti] + y * sn[ti] + diag) / RS);
       acc[ti * NR + r] += wv;
     }
@@ -208,7 +208,7 @@ function detectLines(src) {
   for (let ti = 0; ti < NT; ti++) for (let r = 1; r < NR - 1; r++) {
     const v = acc[ti * NR + r]; if (v < minV) continue;
     let ok = true;
-    for (let dt = -3; dt <= 3 && ok; dt++) for (let dr = -3; dr <= 3; dr++) {
+    for (let dt = -2; dt <= 2 && ok; dt++) for (let dr = -3; dr <= 3; dr++) {
       if (!dt && !dr) continue; const tj = (ti + dt + NT) % NT, rj = r + dr; if (rj < 0 || rj >= NR) continue;
       const u = acc[tj * NR + rj]; if (u > v || (u === v && (dt < 0 || (dt === 0 && dr < 0)))) { ok = false; break; }
     }
@@ -228,7 +228,7 @@ function detectLines(src) {
   const sideCache = new Map();
   const side = (a, b, cx, cy, key) => {
     if (sideCache.has(key)) return sideCache.get(key);
-    const ls = lineScore(E, toSrc(a), toSrc(b));
+    const ls = lineScore(E, toSrc(a), toSrc(b), 2.5, 2);
     const L = Math.hypot(b.x - a.x, b.y - a.y) || 1; let nx = -(b.y - a.y) / L, ny = (b.x - a.x) / L;
     const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2; if ((cx - mx) * nx + (cy - my) * ny < 0) { nx = -nx; ny = -ny; }
     let si = 0, so = 0, n = 0, thin = 0;
@@ -239,7 +239,7 @@ function detectLines(src) {
       si += vi; so += vo; n++;
       // a printed/grout line: the middle is darker than both sides
       let vc = 255; for (let o = -2; o <= 2; o++) { const v = gray(px + nx * o, py + ny * o); if (v < vc) vc = v; }
-      if (vc < Math.min(vi, vo) - 12) thin++;
+      if (vc < Math.min(vi, vo) - 8) thin++;
     }
     const r = { ls, diff: n > 4 ? (si - so) / n : 0, thin: n ? thin / n : 1 };
     sideCache.set(key, r); return r;
@@ -256,15 +256,15 @@ function detectLines(src) {
       if (!sg) continue;
       const cx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4, cy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4;
       const S = [side(q[0], q[1], cx, cy, `t${i},${k},${l}`), side(q[1], q[2], cx, cy, `r${l},${i},${j}`), side(q[2], q[3], cx, cy, `b${j},${k},${l}`), side(q[3], q[0], cx, cy, `l${k},${i},${j}`)];
-      const mn = Math.min(...S.map(s => s.ls)); if (mn < 5) continue;
-      // each side must be a step (inside brighter or darker than outside, all the same way), not a thin line
-      const step = s => Math.abs(s.diff) >= Math.max(3, 0.35 * s.ls) && s.thin < 0.35;
-      if (!(S.every(s => s.diff > 0) || S.every(s => s.diff < 0)) || !S.every(step)) continue;
+      const mn = Math.min(...S.map(s => s.ls)); if (mn < 2) continue;
+      // each side must be a step (inside clearly brighter or darker than outside), not a thin printed/grout line
+      const step = s => Math.abs(s.diff) >= Math.max(2, 0.35 * s.ls) && s.thin < 0.2;
+      if (!S.every(step)) continue;
       const sc = (S.reduce((t, s) => t + s.ls, 0) + 2 * mn) * (0.25 + 0.75 * Math.min(1, area / (w * h * 0.3)));
       if (sc > bs) { bs = sc; best = q; }
     }
   }
-  if (!best || bs < 40) return null;
+  if (!best || bs < 15) return null;
   return best.map(p => ({ x: Math.min(src.width, Math.max(0, p.x / E.k)), y: Math.min(src.height, Math.max(0, p.y / E.k)) }));
 }
 // pull every side of q onto the strongest straight edge near it (each end may move on its own),
@@ -913,7 +913,7 @@ function edgeMapOf(src) {
 // how well the segment a-b (image px) sits on one continuous straight edge.
 // Mean contrast across the line, weighted by how much of the line is actually on the edge,
 // so a real border scores high and a row of letters (full of gaps) does not.
-function lineScore(E, a, b) {
+function lineScore(E, a, b, thr = 6, tol = 1) {
   const ax = a.x * E.k, ay = a.y * E.k, bx = b.x * E.k, by = b.y * E.k;
   const len = Math.hypot(bx - ax, by - ay); if (len < 4) return 0;
   const nx = -(by - ay) / len, ny = (bx - ax) / len, N = Math.min(40, Math.max(8, len | 0));
@@ -921,13 +921,13 @@ function lineScore(E, a, b) {
   for (let k = 0; k < N; k++) {
     const t = 0.06 + 0.88 * k / (N - 1);
     const x = ax + (bx - ax) * t, y = ay + (by - ay) * t;
-    if (x < 1 || y < 1 || x >= E.w - 2 || y >= E.h - 2) continue;
+    if (x < tol + 1 || y < tol + 1 || x >= E.w - tol - 2 || y >= E.h - tol - 2) continue;
     let best = 0;
-    for (let o = -1; o <= 1; o++) {
+    for (let o = -tol; o <= tol; o++) {
       const i = Math.round(y + ny * o) * E.w + Math.round(x + nx * o);
       const v = E.gx[i] * nx + E.gy[i] * ny; if (Math.abs(v) > Math.abs(best)) best = v;
     }
-    if (best > 0) { pos += best; if (best > 6) np++; } else { neg -= best; if (best < -6) nn++; }
+    if (best > 0) { pos += best; if (best > thr) np++; } else { neg -= best; if (best < -thr) nn++; }
     cnt++;
   }
   if (cnt < N * 0.6) return 0;
